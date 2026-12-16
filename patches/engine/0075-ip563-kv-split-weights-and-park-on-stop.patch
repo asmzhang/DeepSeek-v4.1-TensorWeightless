@@ -1,0 +1,1205 @@
+From 3ee9cd328a902be83dcc5d5aaa18861e31dfb3af Mon Sep 17 00:00:00 2001
+From: abliter8-ai <250615982+abliter8-ai@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 11:01:53 +0000
+Subject: [PATCH] dsv41: 0075 periodic unequal KV split owner schedule and
+ graceful park-on-stop
+
+---
+ zig/kernels/cuda/deepseek_v41/kvsplit.cu      |  58 +++--
+ zig/src/families/deepseek_v41/batch_graph.zig |   2 +-
+ zig/src/families/deepseek_v41/cuda_kv.zig     |  40 ++--
+ zig/src/families/deepseek_v41/cuda_model.zig  |   3 +
+ zig/src/families/deepseek_v41/kv/budget.zig   |  22 +-
+ .../families/deepseek_v41/kv/placement.zig    |  29 ++-
+ zig/src/families/deepseek_v41/kv/split.zig    |  93 ++++++--
+ .../families/deepseek_v41/serve_engine.zig    |   1 +
+ .../deepseek_v41/session_protocol.zig         |   4 +
+ .../families/deepseek_v41/sessions_gpu.zig    |  10 +-
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ zig/src/sessions/disk_pages.zig               |  35 ++-
+ zig/src/sessions/pool.zig                     | 208 +++++++++++++++---
+ zig/src/sessions/store.zig                    |  43 +++-
+ 14 files changed, 449 insertions(+), 100 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/kvsplit.cu b/zig/kernels/cuda/deepseek_v41/kvsplit.cu
+index f8b5409d..a33ec82d 100644
+--- a/zig/kernels/cuda/deepseek_v41/kvsplit.cu
++++ b/zig/kernels/cuda/deepseek_v41/kvsplit.cu
+@@ -23,6 +23,18 @@ struct DenseArgs {
+ };
+ static_assert(sizeof(DenseArgs) == 80, "kv/split.zig DenseArgs");
+ 
++__device__ __forceinline__ uint32_t world_count(uint32_t wp) { return wp & 0xFu; }
++__device__ __forceinline__ uint32_t owner_at_residue(uint32_t wp, uint32_t c) {
++    return ((wp >> 4) & 0xFu) == 0u ? c : ((wp >> (8u + 3u * c)) & 0x7u);
++}
++__device__ __forceinline__ uint32_t owner_of(int sv, uint32_t psh, uint32_t wp) {
++    const uint32_t W = wp & 0xFu;
++    if (sv < 0) return W;
++    const uint32_t pg = (uint32_t)sv >> psh;
++    const uint32_t P = (wp >> 4) & 0xFu;
++    return P == 0u ? (pg % W) : ((wp >> (8u + 3u * (pg % P))) & 0x7u);
++}
++
+ __global__ void __launch_bounds__(256) dense_kernel(const DenseArgs a) {
+     const uint32_t wpr = a.row_bytes >> 3;                      // 8-byte words a row
+     const long long n = (long long)a.rows * a.k;
+@@ -37,7 +49,7 @@ __global__ void __launch_bounds__(256) dense_kernel(const DenseArgs a) {
+         const unsigned long long row = ((unsigned long long)local << a.psh) | (t & ((1u << a.psh) - 1u));
+         const uint64_t* src = reinterpret_cast<const uint64_t*>(a.base + row * a.row_bytes);
+         reinterpret_cast<uint64_t*>(a.send + (unsigned long long)i * a.row_bytes)[q] = src[q];
+-        if (q == 0) a.tok[i] = sv < 0 ? -1 : (int)((long long)((t >> a.psh) % a.world) * n + i);
++        if (q == 0) a.tok[i] = sv < 0 ? -1 : (int)((long long)owner_of(sv, a.psh, a.world) * n + i);
+     }
+ }
+ 
+@@ -60,16 +72,12 @@ static_assert(sizeof(PackArgs) == 88, "kv/split.zig PackArgs");
+ constexpr int kMaxWorld = 8;      // kv/split.zig max_world
+ constexpr int kPackThreads = 256; // entries a block; the launch's block size
+ 
+-__device__ __forceinline__ uint32_t owner_of(int sv, uint32_t psh, uint32_t world) {
+-    return sv < 0 ? world : ((uint32_t)sv >> psh) % world;   // world: no owner
+-}
+-
+ __global__ void __launch_bounds__(kPackThreads) pack_kernel(const PackArgs a) {
+     __shared__ uint32_t s_before[kMaxWorld];                     // each owner's entries before this block's
+     __shared__ uint32_t s_warp[kMaxWorld][kPackThreads / 32];    // each warp's entries of each owner
+     __shared__ unsigned long long s_row[kPackThreads];           // this block's owned rows by place (from the first)
+     const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+-    const uint32_t W = a.world;
++    const uint32_t W = world_count(a.world), wp = a.world;
+     const long long n = (long long)a.rows * a.k;
+     const long long start = (long long)blockIdx.x * kPackThreads;
+     if (tid < kMaxWorld) s_before[tid] = 0u;
+@@ -79,7 +87,7 @@ __global__ void __launch_bounds__(kPackThreads) pack_kernel(const PackArgs a) {
+ #pragma unroll
+     for (int q = 0; q < kMaxWorld; q++) c[q] = 0u;
+     for (long long j = tid; j < start; j += kPackThreads) {
+-        const uint32_t o = owner_of(a.sel[j], a.psh, W);
++        const uint32_t o = owner_of(a.sel[j], a.psh, wp);
+ #pragma unroll
+         for (int q = 0; q < kMaxWorld; q++) c[q] += (uint32_t)(o == (uint32_t)q);
+     }
+@@ -97,7 +105,7 @@ __global__ void __launch_bounds__(kPackThreads) pack_kernel(const PackArgs a) {
+     // 2. this block's entries: a ballot an owner gives the place inside the warp, the warps before add theirs
+     const long long i = start + tid;
+     const int sv = i < n ? a.sel[i] : -1;
+-    const uint32_t o = owner_of(sv, a.psh, W);
++    const uint32_t o = owner_of(sv, a.psh, wp);
+     const uint32_t lt = (1u << lane) - 1u;
+     uint32_t below = 0u;
+ #pragma unroll
+@@ -184,7 +192,7 @@ __global__ void __launch_bounds__(256) dedup_mark_kernel(const DedupArgs d) {
+ 
+ __global__ void __launch_bounds__(kPackThreads) dedup_flags_kernel(const DedupArgs d) {
+     __shared__ uint32_t s_cnt[kMaxWorld];
+-    const uint32_t tid = threadIdx.x, W = d.p.world;
++    const uint32_t tid = threadIdx.x, W = world_count(d.p.world), wp = d.p.world;
+     const long long n = (long long)d.p.rows * d.p.k;
+     const long long i = (long long)blockIdx.x * kPackThreads + tid;
+     if (tid < kMaxWorld) s_cnt[tid] = 0u;
+@@ -195,7 +203,7 @@ __global__ void __launch_bounds__(kPackThreads) dedup_flags_kernel(const DedupAr
+         int f = -1;
+         if (sv >= 0) {
+             f = d.map[dedup_key(d.p, i, sv)];
+-            if ((long long)f == i) code = owner_of(sv, d.p.psh, W);
++            if ((long long)f == i) code = owner_of(sv, d.p.psh, wp);
+         }
+         d.first[i] = f;
+         d.place[i] = (int)code;
+@@ -210,7 +218,7 @@ __global__ void __launch_bounds__(kPackThreads) dedup_pack_kernel(const DedupArg
+     __shared__ uint32_t s_warp[kMaxWorld][kPackThreads / 32];
+     __shared__ unsigned long long s_row[kPackThreads];
+     const PackArgs& a = d.p;
+-    const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5, W = a.world;
++    const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5, W = world_count(a.world);
+     const long long n = (long long)a.rows * a.k;
+     const long long i = (long long)blockIdx.x * kPackThreads + tid;
+     if (tid < kMaxWorld) {
+@@ -290,11 +298,20 @@ static_assert(sizeof(HistArgs) == 72, "kv/split.zig HistArgs");
+ __global__ void __launch_bounds__(256) hist_gather_kernel(const HistArgs a) {
+     const uint32_t wpr = a.row_bytes >> 3;
+     const uint32_t mask = (1u << a.psh) - 1u;
++    const uint32_t W = world_count(a.world), P = (a.world >> 4) & 0xFu;
++    uint32_t my_res[kMaxWorld];
++    uint32_t my_cnt = 0u;
++    if (P != 0u) {
++        for (uint32_t c = 0u; c < P; ++c) {
++            if (((a.world >> (8u + 3u * c)) & 0x7u) == a.rank) my_res[my_cnt++] = c;
++        }
++    }
+     const long long words = (long long)a.m * wpr;
+     for (long long w = (long long)blockIdx.x * blockDim.x + threadIdx.x; w < words; w += (long long)gridDim.x * blockDim.x) {
+         const uint32_t i = (uint32_t)(w / wpr);
+         const uint32_t q = (uint32_t)(w - (long long)i * wpr);
+-        const uint32_t lp = a.rank + a.world * (i >> a.psh);
++        const uint32_t j = i >> a.psh;
++        const uint32_t lp = (P == 0u) ? (a.rank + W * j) : (my_cnt == 0u ? a.pages : ((j / my_cnt) * P + my_res[j % my_cnt]));
+         if (lp >= a.pages) continue;
+         const unsigned long long row = ((unsigned long long)(uint32_t)a.table[lp] << a.psh) | (i & mask);
+         const uint64_t* src = reinterpret_cast<const uint64_t*>(a.base + row * a.row_bytes);
+@@ -305,6 +322,7 @@ __global__ void __launch_bounds__(256) hist_gather_kernel(const HistArgs a) {
+ __global__ void __launch_bounds__(256) hist_tok_kernel(const HistArgs a) {
+     const long long n = (long long)a.rows * a.k;
+     const uint32_t mask = (1u << a.psh) - 1u;
++    const uint32_t W = world_count(a.world), P = (a.world >> 4) & 0xFu;
+     for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x * blockDim.x) {
+         const int sv = a.sel[i];
+         if (sv < 0) {
+@@ -312,7 +330,21 @@ __global__ void __launch_bounds__(256) hist_tok_kernel(const HistArgs a) {
+             continue;
+         }
+         const uint32_t pg = (uint32_t)sv >> a.psh;
+-        a.tok[i] = (int)((pg % a.world) * a.m + (((pg / a.world) << a.psh) | ((uint32_t)sv & mask)));
++        if (P == 0u) {
++            a.tok[i] = (int)((pg % W) * a.m + (((pg / W) << a.psh) | ((uint32_t)sv & mask)));
++        } else {
++            const uint32_t c = pg % P;
++            const uint32_t o = (a.world >> (8u + 3u * c)) & 0x7u;
++            uint32_t tot = 0u, sub = 0u;
++            for (uint32_t cc = 0u; cc < P; ++cc) {
++                if (((a.world >> (8u + 3u * cc)) & 0x7u) == o) {
++                    if (cc < c) ++sub;
++                    ++tot;
++                }
++            }
++            const uint32_t idx = (((pg / P) * tot + sub) << a.psh) | ((uint32_t)sv & mask);
++            a.tok[i] = (int)(o * a.m + idx);
++        }
+     }
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/batch_graph.zig b/zig/src/families/deepseek_v41/batch_graph.zig
+index 9b085c15..84f64c27 100644
+--- a/zig/src/families/deepseek_v41/batch_graph.zig
++++ b/zig/src/families/deepseek_v41/batch_graph.zig
+@@ -96,7 +96,7 @@ pub fn exchange(b: *Batch, r: *run.Runner, c: *const calls.Call) !void {
+         .psh = @intCast(x[6].arg.i),
+         .base = try r.tensorAddr(x[1].arg.t),
+         .row_bytes = block.Pool.row_bytes,
+-        .world = kx.world,
++        .world = kx.worldPacked(),
+         .send = try r.tensorAddr(x[3].arg.t),
+         .tok = try r.tensorAddr(x[5].arg.t),
+     };
+diff --git a/zig/src/families/deepseek_v41/cuda_kv.zig b/zig/src/families/deepseek_v41/cuda_kv.zig
+index e71b3140..da74aa04 100644
+--- a/zig/src/families/deepseek_v41/cuda_kv.zig
++++ b/zig/src/families/deepseek_v41/cuda_kv.zig
+@@ -20,6 +20,8 @@ pub const Options = struct {
+     tokens: u64,
+     /// TF_DSV41_KV_SPLIT (needs TP > 1)
+     split: bool = false,
++    /// TF_DSV41_KV_SPLIT_WEIGHTS periodic owner schedule (default even)
++    sched: sessions.pool.Schedule = .{},
+     /// the live slot's capacity in positions (Forward's limit)
+     capacity: u64,
+     /// TF_DSV41_KV_SPLIT_UNION_MIB, bytes
+@@ -39,10 +41,13 @@ pub fn optionsFromEnv(capacity: u64, world: u32) !?Options {
+     const tokens = (try @import("sys").environment.read(?u64, "TF_DSV41_POOL_TOKENS", null)) orelse return null;
+     const split = try @import("sys").environment.read(bool, "TF_DSV41_KV_SPLIT", false);
+     if (split and world < 2) return error.SplitNeedsTp;
++    const weights_raw = @import("sys").environment.Process.get(.{}, "TF_DSV41_KV_SPLIT_WEIGHTS") orelse "";
++    const sched = if (split) try sessions.pool.Schedule.parse(world, weights_raw) else sessions.pool.Schedule.even(world);
+     const mib = try @import("sys").environment.read(u64, "TF_DSV41_KV_SPLIT_UNION_MIB", 128);
+     // pool settings: rounded up to whole pages of every residue
+-    const unit: u64 = 256 * @as(u64, world);
+-    return .{ .tokens = (tokens + unit - 1) / unit * unit, .split = split, .capacity = capacity, .union_cap = mib << 20 };
++    const period: u64 = if (split and world > 1) sched.period else world;
++    const unit: u64 = 256 * @max(period, 1);
++    return .{ .tokens = (tokens + unit - 1) / unit * unit, .split = split, .sched = sched, .capacity = capacity, .union_cap = mib << 20 };
+ }
+ 
+ /// TF_CUDA_CARVEOUT=1 from the card or a lending daemon: the pool's family tensors go there first; null off.
+@@ -103,10 +108,10 @@ pub fn bootCheck(gpa: std.mem.Allocator, ctx: *const cuda.Context, cfg: *const C
+     var terms = try budget.zigFromEnv();
+     terms.growth += @as(f64, @floatFromInt(o.resident)) / budget.GiB;
+     const carved = try carvedBytes(gpa, &layout, o, rank, world);
+-    const measured: budget.Measured = .{ .rank = rank, .avail_gib = @as(f64, @floatFromInt(mi.available)) / budget.GiB, .terms = terms, .carved = carved };
++    const measured: budget.Measured = .{ .rank = rank, .avail_gib = @as(f64, @floatFromInt(mi.available)) / budget.GiB, .terms = terms, .carved = carved, .sched = o.sched };
+     var r = budget.serveCheck(knobs, measured, layout.pool(), world, o.tokens);
+     // the hint with a carveout: first-fit placement recomputed at each candidate size, not this pool's carried
+-    const place = if (o.carve) |c| kv.placement.Placement.of(layout.pool(), world, c.spans) else null;
++    const place = if (o.carve) |c| kv.placement.Placement.ofScheduled(layout.pool(), world, rank, o.sched, c.spans) else null;
+     if (place) |*p| {
+         r.largest = kv.placement.largestAtLoad(knobs, measured, p);
+         r.largest_paged = r.largest;
+@@ -120,16 +125,16 @@ pub fn bootCheck(gpa: std.mem.Allocator, ctx: *const cuda.Context, cfg: *const C
+     return .{ .rank = rank, .at_check = r.avail_gib, .pool_gib = r.pool_gib - r.carved_gib, .pool_tokens = o.tokens, .bytes_a_token = r.bytes_a_token, .reserve = try budget.reserveFromEnv(), .dip = terms.dip, .hard = r.hard, .target = target, .workspace = o.workspace, .place = place };
+ }
+ 
+-/// The pool over `layout`: a split layout's residues are the ranks', an unsplit one's is a single residue.
+-fn poolOf(gpa: std.mem.Allocator, layout: *kv.Layout, tokens: u64, rank: u32, world: u32) !sessions.Pool {
++/// The pool over `layout`: a split layout's residues follow `sched`, an unsplit one's is a single residue.
++fn poolOf(gpa: std.mem.Allocator, layout: *kv.Layout, tokens: u64, rank: u32, world: u32, sched: sessions.pool.Schedule) !sessions.Pool {
+     const split = layout.opts.split;
+-    return sessions.Pool.init(gpa, layout.pool(), tokens, if (split) world else 1, if (split) rank else 0);
++    return sessions.Pool.initScheduled(gpa, layout.pool(), tokens, if (split) world else 1, if (split) rank else 0, sched);
+ }
+ 
+ /// Bytes of the pool `o.carve` will hold (kv.DevicePool's placement over the pool Kv.init makes); 0 without one.
+ fn carvedBytes(gpa: std.mem.Allocator, layout: *kv.Layout, o: Options, rank: u32, world: u32) !u64 {
+     if (o.carve == null) return 0;
+-    var pool = try poolOf(gpa, layout, o.tokens, rank, world);
++    var pool = try poolOf(gpa, layout, o.tokens, rank, world, o.sched);
+     defer pool.deinit();
+     return kv.DevicePool.carvedBytes(&pool, o.carve);
+ }
+@@ -195,7 +200,12 @@ pub const Kv = struct {
+         const k = try gpa.create(Kv);
+         errdefer gpa.destroy(k);
+         k.* = .{ .gpa = gpa, .layout = try kv.Layout.fromConfig(cfg, .{ .split = o.split and world > 1 }), .pool = undefined, .dev = undefined, .slot = undefined, .opts = o, .world = world, .rank = @intCast(comm.rank()), .comm = comm, .runner = runner };
+-        k.pool = try poolOf(gpa, &k.layout, o.tokens, k.rank, world);
++        k.pool = try poolOf(gpa, &k.layout, o.tokens, k.rank, world, o.sched);
++        if (k.layout.opts.split and !k.pool.sched.isEven(world) and !quiet) {
++            std.log.info("[tensorfold] split KV rank {d}/{d}: periodic owner schedule period={d}, rank pages={d}/{d} ({d:.0} B/tok)", .{
++                k.rank, world, k.pool.period, k.pool.local_pages, k.pool.npages, k.pool.layout.bytesPerTokenScheduled(world, k.rank, k.pool.sched),
++            });
++        }
+         errdefer k.pool.deinit();
+         k.slots = try gpa.alloc(*sessions.Slot, @max(o.slots, 1));
+         errdefer gpa.free(k.slots);
+@@ -275,6 +285,10 @@ pub const Kv = struct {
+         k.slot = k.slots[i];
+     }
+ 
++    pub fn worldPacked(k: *const Kv) u32 {
++        return k.pool.sched.packWorld(k.world);
++    }
++
+     /// The emitter's view of the pool (block.Options.pool).
+     pub fn options(k: *Kv) !block.Pool {
+         const fams = k.layout.families();
+@@ -361,7 +375,7 @@ pub const Kv = struct {
+             .psh = a.psh,
+             .base = a.comp,
+             .row_bytes = block.Pool.row_bytes,
+-            .world = k.world,
++            .world = k.worldPacked(),
+             .send = a.send,
+             .tok = a.tok,
+         };
+@@ -380,7 +394,7 @@ pub const Kv = struct {
+         const n: usize = @intCast(a.sel.shape[0]);
+         const kk: u32 = @intCast(a.sel.shape[1]);
+         if (k.hist) {
+-            const m = kv.split.historyRows(k.slot.len, a.psh, k.world);
++            const m = kv.split.historyRows(k.slot.len, a.psh, k.worldPacked());
+             if (m > 0 and m <= k.opts.union_cap / ((@as(u64, k.world) + 1) * block.Pool.row_bytes)) return k.historyOf(r, a, n, kk, m);
+         }
+         // the drain also ends the last union's async uploads, so its pinned staging is free again
+@@ -395,7 +409,7 @@ pub const Kv = struct {
+             for (blocks.items) |*b| b.deinit(k.gpa);
+             blocks.deinit(k.gpa);
+         }
+-        try kv.split.planUnion(k.gpa, .{ .sel = sel, .k = kk, .table = table, .psh = a.psh, .world = k.world, .rank = k.rank, .row_bytes = block.Pool.row_bytes, .cap = k.opts.union_cap }, &blocks);
++        try kv.split.planUnion(k.gpa, .{ .sel = sel, .k = kk, .table = table, .psh = a.psh, .world = k.worldPacked(), .rank = k.rank, .row_bytes = block.Pool.row_bytes, .cap = k.opts.union_cap }, &blocks);
+         if (blocks.items.len != 1) return k.keepBlocks(r, a.comp, a.send, a.recv, a.tok, kk, &blocks);
+         const b = blocks.items[0];
+         if (k.phys == null or k.phys.?.len < 4 * b.phys.len) {
+@@ -424,7 +438,7 @@ pub const Kv = struct {
+             .pages = k.slot.len,
+             .psh = a.psh,
+             .rank = k.rank,
+-            .world = k.world,
++            .world = k.worldPacked(),
+             .m = m,
+             .row_bytes = block.Pool.row_bytes,
+             .base = a.comp,
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index ad33b1a9..e4c2e4fe 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -358,6 +358,9 @@ pub const Model = struct {
+             tr.step("forward", cuda.usage(false));
+             m.boot_check = try kvs.bootCheck(gpa, &m.ctx, &m.cfg, ko, m.tcfg.rank, world);
+             m.f.kv = try kvs.Kv.init(gpa, &m.driver, &m.ctx, &m.cfg, ko, &m.runner, comm);
++            if (world > 1) {
++                try @import("session_protocol.zig").agreePair(&m.session.plan, @intCast(m.f.kv.?.worldPacked()), @intCast(ko.tokens));
++            }
+             m.f.opts.pool = try m.f.kv.?.options();
+             tr.step("kv pool", cuda.usage(false));
+         }
+diff --git a/zig/src/families/deepseek_v41/kv/budget.zig b/zig/src/families/deepseek_v41/kv/budget.zig
+index c450e34a..5f8b1aa3 100644
+--- a/zig/src/families/deepseek_v41/kv/budget.zig
++++ b/zig/src/families/deepseek_v41/kv/budget.zig
+@@ -246,11 +246,25 @@ pub fn poolBytes(layout: sessions.Layout, world: u32, tokens: u64) u64 {
+     return b;
+ }
+ 
++pub fn poolBytesScheduled(layout: sessions.Layout, world: u32, rank: u32, sched: sessions.pool.Schedule, tokens: u64) u64 {
++    if (world <= 1 or sched.counts[0] == 0 or sched.isEven(world)) return poolBytes(layout, world, tokens);
++    var b: u64 = 0;
++    for (layout.families) |f| {
++        const rows = tokens / f.ratio;
++        b += if (f.split) (@as(u64, f.row_bytes) * rows * sched.counts[rank]) / sched.period else @as(u64, f.row_bytes) * rows;
++    }
++    return b;
++}
++
+ /// Bytes a token: a 1M-token pool's bytes / 2^20 (1,790 replicated, 1,060 split over two ranks).
+ pub fn tokenBytes(layout: sessions.Layout, world: u32) f64 {
+     return @as(f64, @floatFromInt(poolBytes(layout, world, 1 << 20))) / @as(f64, 1 << 20);
+ }
+ 
++pub fn tokenBytesScheduled(layout: sessions.Layout, world: u32, rank: u32, sched: sessions.pool.Schedule) f64 {
++    return @as(f64, @floatFromInt(poolBytesScheduled(layout, world, rank, sched, 1 << 20))) / @as(f64, 1 << 20);
++}
++
+ /// What the check measured: MemAvailable at the check (GiB) and the rank's terms.
+ pub const Measured = struct {
+     rank: u32,
+@@ -258,6 +272,7 @@ pub const Measured = struct {
+     terms: Serve,
+     /// bytes of the pool the display carveout will hold (TF_CUDA_CARVEOUT=1): outside MemAvailable, so not charged
+     carved: u64 = 0,
++    sched: sessions.pool.Schedule = .{},
+ };
+ 
+ pub const Result = struct {
+@@ -313,8 +328,8 @@ pub fn worstAt(avail_gib: f64, pool_gib: f64, terms: Serve) f64 {
+ 
+ /// Load-time check: MemAvailable - pool (split-aware, less what the carveout holds) - growth - worst dip >= hard floor.
+ pub fn serveCheck(k: Knobs, m: Measured, layout: sessions.Layout, world: u32, pool_tokens: u64) Result {
+-    const per = tokenBytes(layout, world);
+-    const bytes = poolBytes(layout, world, pool_tokens);
++    const per = tokenBytesScheduled(layout, world, m.rank, m.sched);
++    const bytes = poolBytesScheduled(layout, world, m.rank, m.sched, pool_tokens);
+     const pool_gib = @as(f64, @floatFromInt(bytes)) / GiB;
+     const carved_gib = @as(f64, @floatFromInt(@min(m.carved, bytes))) / GiB;
+     const worst = worstAt(m.avail_gib, pool_gib - carved_gib, m.terms);
+@@ -322,7 +337,8 @@ pub fn serveCheck(k: Knobs, m: Measured, layout: sessions.Layout, world: u32, po
+     for (layout.families) |f| split = split or (f.split and world > 1);
+     // the carveout's bytes are room the device part of a larger pool does not use
+     const largest = largestPool(m.avail_gib + carved_gib, m.terms, k.hard_gib, per);
+-    const step = @as(u64, layout.page) * (if (split) world else 1);
++    const period: u64 = if (split and m.sched.counts[0] != 0) m.sched.period else if (split) world else 1;
++    const step = @as(u64, layout.page) * period;
+     return .{
+         .rank = m.rank,
+         .ok = worst >= k.hard_gib,
+diff --git a/zig/src/families/deepseek_v41/kv/placement.zig b/zig/src/families/deepseek_v41/kv/placement.zig
+index 44b1e3ff..6a625a0b 100644
+--- a/zig/src/families/deepseek_v41/kv/placement.zig
++++ b/zig/src/families/deepseek_v41/kv/placement.zig
+@@ -12,10 +12,16 @@ pub const Placement = struct {
+     n: usize = 0,
+     page: u32,
+     world: u32,
++    rank: u32 = 0,
++    sched: sessions.pool.Schedule = .{},
+     spans: Spans,
+ 
+     pub fn of(layout: sessions.Layout, world: u32, spans: Spans) Placement {
+-        var p: Placement = .{ .page = layout.page, .world = world, .spans = spans };
++        return ofScheduled(layout, world, 0, sessions.pool.Schedule.even(world), spans);
++    }
++
++    pub fn ofScheduled(layout: sessions.Layout, world: u32, rank: u32, sched: sessions.pool.Schedule, spans: Spans) Placement {
++        var p: Placement = .{ .page = layout.page, .world = world, .rank = rank, .sched = sched, .spans = spans };
+         for (layout.families) |f| {
+             p.fams[p.n] = .{ .name = "", .ratio = f.ratio, .row_bytes = f.row_bytes, .split = f.split };
+             p.n += 1;
+@@ -32,9 +38,11 @@ pub const Placement = struct {
+     pub fn carved(p: *const Placement, tokens: u64) u64 {
+         var spans = p.spans;
+         const npages = tokens / p.page;
++        const uneven = p.world > 1 and p.sched.counts[0] != 0 and !p.sched.isEven(p.world);
+         var n: u64 = 0;
+         for (p.fams[0..p.n]) |f| {
+-            const pages = if (f.split and p.world > 1) npages / p.world + 2 else npages + 1;
++            const local = if (uneven) (npages / p.sched.period) * p.sched.counts[p.rank] else npages / p.world;
++            const pages = if (f.split and p.world > 1) local + 2 else npages + 1;
+             const len = pages * f.pageBytes(p.page);
+             if (spans.take(len) != null) n += len;
+         }
+@@ -51,8 +59,8 @@ pub const Placement = struct {
+ pub fn largestAtLoad(k: budget.Knobs, m: budget.Measured, p: *const Placement) u64 {
+     const layout = p.poolLayout();
+     const world = p.world;
+-    const step = stepOf(layout, world);
+-    const per = budget.tokenBytes(layout, world);
++    const step = stepOfScheduled(layout, world, p.sched);
++    const per = budget.tokenBytesScheduled(layout, world, p.rank, p.sched);
+     // no pool past this fits even with the whole carveout carved; one more step covers rounding
+     var tokens = budget.largestPool(m.avail_gib + gib(p.cap()), m.terms, k.hard_gib, per) / step * step + step;
+     while (tokens > 0) : (tokens -= step) {
+@@ -67,8 +75,8 @@ pub fn largestAtLoad(k: budget.Knobs, m: budget.Measured, p: *const Placement) u
+ pub fn largestAfterBoot(worst: f64, hard: f64, device_gib: f64, p: *const Placement) u64 {
+     const layout = p.poolLayout();
+     const world = p.world;
+-    const step = stepOf(layout, world);
+-    const per = budget.tokenBytes(layout, world);
++    const step = stepOfScheduled(layout, world, p.sched);
++    const per = budget.tokenBytesScheduled(layout, world, p.rank, p.sched);
+     const room = @max(0.0, worst - hard + device_gib + gib(p.cap()));
+     var tokens = @as(u64, @intFromFloat(@floor(room * budget.GiB / per))) / step * step + step;
+     while (tokens > 0) : (tokens -= step) if (worst - (deviceGib(p, tokens) - device_gib) >= hard) return tokens;
+@@ -77,15 +85,20 @@ pub fn largestAfterBoot(worst: f64, hard: f64, device_gib: f64, p: *const Placem
+ 
+ /// GiB of a `tokens` pool outside the carveout, as serveCheck charges it.
+ fn deviceGib(p: *const Placement, tokens: u64) f64 {
+-    const bytes = budget.poolBytes(p.poolLayout(), p.world, tokens);
++    const bytes = budget.poolBytesScheduled(p.poolLayout(), p.world, p.rank, p.sched, tokens);
+     return gib(bytes - @min(p.carved(tokens), bytes));
+ }
+ 
+ /// Tokens in a whole page of every residue (serveCheck's step).
+ fn stepOf(layout: sessions.Layout, world: u32) u64 {
++    return stepOfScheduled(layout, world, sessions.pool.Schedule.even(world));
++}
++
++fn stepOfScheduled(layout: sessions.Layout, world: u32, sched: sessions.pool.Schedule) u64 {
+     var split = false;
+     for (layout.families) |f| split = split or (f.split and world > 1);
+-    return @as(u64, layout.page) * (if (split) world else 1);
++    const mult: u64 = if (split) (if (sched.period > 1) sched.period else world) else 1;
++    return @as(u64, layout.page) * mult;
+ }
+ 
+ fn gib(bytes: u64) f64 {
+diff --git a/zig/src/families/deepseek_v41/kv/split.zig b/zig/src/families/deepseek_v41/kv/split.zig
+index 36c79ba5..012874f2 100644
+--- a/zig/src/families/deepseek_v41/kv/split.zig
++++ b/zig/src/families/deepseek_v41/kv/split.zig
+@@ -125,15 +125,39 @@ pub const HistArgs = extern struct {
+     tok: u64,
+ };
+ 
+-/// Rows an owner in a history union of `pages` mapped pages: owner 0's pages (the most), whole.
+-pub fn historyRows(pages: u32, psh: u32, world: u32) u32 {
+-    return ((pages + world - 1) / world) << @intCast(psh);
++/// Rows an owner in a history union of `pages` mapped pages: largest owner's pages, whole.
++pub fn historyRows(pages: u32, psh: u32, wp: u32) u32 {
++    const w = worldCount(wp);
++    const p = (wp >> 4) & 0xF;
++    if (p == 0) return ((pages + w - 1) / w) << @intCast(psh);
++    var cnt: [max_world]u32 = @splat(0);
++    for (0..p) |c| cnt[ownerAtResidue(wp, @intCast(c))] += 1;
++    var rem_cnt: [max_world]u32 = @splat(0);
++    for (0..(pages % p)) |c| rem_cnt[ownerAtResidue(wp, @intCast(c))] += 1;
++    const full = pages / p;
++    var max_pages: u32 = 0;
++    for (0..w) |r| max_pages = @max(max_pages, full * cnt[r] + rem_cnt[r]);
++    return max_pages << @intCast(psh);
+ }
+ 
+ /// A row's place in its owner's history list: its page's turn among the owner's pages, then its row in it.
+-pub fn historyIndex(t: u32, psh: u32, world: u32) u32 {
++pub fn historyIndex(t: u32, psh: u32, wp: u32) u32 {
+     const mask = (@as(u32, 1) << @intCast(psh)) - 1;
+-    return (((t >> @intCast(psh)) / world) << @intCast(psh)) | (t & mask);
++    const pg = t >> @intCast(psh);
++    const p = (wp >> 4) & 0xF;
++    if (p == 0) {
++        const w = worldCount(wp);
++        return ((pg / w) << @intCast(psh)) | (t & mask);
++    }
++    const c = pg % p;
++    const o = ownerAtResidue(wp, c);
++    var tot: u32 = 0;
++    var sub: u32 = 0;
++    for (0..p) |cc| if (ownerAtResidue(wp, @intCast(cc)) == o) {
++        if (cc < c) sub += 1;
++        tot += 1;
++    };
++    return (((pg / p) * tot + sub) << @intCast(psh)) | (t & mask);
+ }
+ 
+ /// TF_DSV41_KV_SPLIT_HISTORY=1: a prefill union under the cap sends the owned rows; no plan, no host sync.
+@@ -170,7 +194,7 @@ pub const HostKernels = struct {
+         return .{ .ptr = h, .vtable = &.{ .dense = dense, .gather = gather, .pack = pack, .dedup = dedup, .history = history } };
+     }
+ 
+-    /// hist_gather / hist_tok: row i of this rank's list is its page rank + W (i >> psh); the tokens by historyIndex.
++    /// hist_gather / hist_tok: row i of this rank's list is its owned logical page; the tokens by historyIndex.
+     fn history(_: *anyopaque, a: HistArgs, _: Stream) anyerror!void {
+         const sel: [*]const i32 = @ptrFromInt(a.sel);
+         const table: [*]const i32 = @ptrFromInt(a.table);
+@@ -178,8 +202,19 @@ pub const HostKernels = struct {
+         const send: [*]u8 = @ptrFromInt(a.send);
+         const tok: [*]i32 = @ptrFromInt(a.tok);
+         const mask = (@as(u32, 1) << @intCast(a.psh)) - 1;
++        const p = (a.world >> 4) & 0xF;
++        const w = worldCount(a.world);
++        var my_residues: [max_world]u32 = @splat(0);
++        var my_cnt: u32 = 0;
++        if (p != 0) {
++            for (0..p) |c| if (ownerAtResidue(a.world, @intCast(c)) == a.rank) {
++                my_residues[my_cnt] = @intCast(c);
++                my_cnt += 1;
++            };
++        }
+         for (0..a.m) |i| {
+-            const lp = a.rank + a.world * (@as(u32, @intCast(i)) >> @intCast(a.psh));
++            const j: u32 = @as(u32, @intCast(i)) >> @intCast(a.psh);
++            const lp: u32 = if (p == 0) a.rank + w * j else if (my_cnt == 0) a.pages else (j / my_cnt) * p + my_residues[j % my_cnt];
+             if (lp >= a.pages) continue;
+             const phys = (@as(usize, @intCast(table[lp])) << @intCast(a.psh)) | (i & mask);
+             @memcpy(send[i * a.row_bytes ..][0..a.row_bytes], base[phys * a.row_bytes ..][0..a.row_bytes]);
+@@ -198,7 +233,8 @@ pub const HostKernels = struct {
+     /// dedup_*'s steps in order on host memory: the first entry of each key, places among each owner's first entries.
+     fn dedup(_: *anyopaque, d: DedupArgs, _: Stream) anyerror!void {
+         const a = d.p;
+-        if (a.world < 1 or a.world > max_world or a.rank >= a.world) return error.BadWorld;
++        const w = worldCount(a.world);
++        if (w < 1 or w > max_world or a.rank >= w) return error.BadWorld;
+         const n = @as(usize, a.rows) * a.k;
+         const sel: [*]const i32 = @ptrFromInt(a.sel);
+         const tab: [*]const i32 = @ptrFromInt(a.table);
+@@ -247,12 +283,13 @@ pub const HostKernels = struct {
+         for (0..n) |i| if (first[i] == @as(i32, @intCast(i))) {
+             map[key(rslot, a.k, span, i, sel[i])] = std.math.maxInt(i32);
+         };
+-        for (0..a.world) |o| lens[o] = @intCast(count[o] * a.row_bytes);
++        for (0..w) |o| lens[o] = @intCast(count[o] * a.row_bytes);
+     }
+ 
+     /// One pass in list order: an owner's running count is each entry's place (pack_kernel's prefix sums).
+     fn pack(_: *anyopaque, a: PackArgs, _: Stream) anyerror!void {
+-        if (a.world < 1 or a.world > max_world or a.rank >= a.world) return error.BadWorld;
++        const w = worldCount(a.world);
++        if (w < 1 or w > max_world or a.rank >= w) return error.BadWorld;
+         const n = @as(usize, a.rows) * a.k;
+         const sel: [*]const i32 = @ptrFromInt(a.sel);
+         const tab: [*]const i32 = @ptrFromInt(a.table);
+@@ -279,7 +316,7 @@ pub const HostKernels = struct {
+             const phys = (@as(usize, local) << @intCast(a.psh)) | (t & mask);
+             @memcpy(send[at * a.row_bytes ..][0..a.row_bytes], base[phys * a.row_bytes ..][0..a.row_bytes]);
+         }
+-        for (0..a.world) |o| lens[o] = @intCast(count[o] * a.row_bytes);
++        for (0..w) |o| lens[o] = @intCast(count[o] * a.row_bytes);
+     }
+ 
+     fn dense(_: *anyopaque, a: DenseArgs, _: Stream) anyerror!void {
+@@ -310,15 +347,31 @@ pub const HostKernels = struct {
+     }
+ };
+ 
+-/// The rank that stores logical row t of a split family: its logical page's residue.
+-pub fn ownerOf(t: u32, psh: u32, world: u32) u32 {
+-    return (t >> @intCast(psh)) % world;
++pub fn worldCount(wp: u32) u32 {
++    return wp & 0xF;
++}
++
++pub fn schedulePeriod(wp: u32) u32 {
++    const p = (wp >> 4) & 0xF;
++    return if (p == 0) (wp & 0xF) else p;
++}
++
++pub fn ownerAtResidue(wp: u32, c: u32) u32 {
++    const p = (wp >> 4) & 0xF;
++    return if (p == 0) c else ((wp >> @intCast(8 + 3 * c)) & 0x7);
++}
++
++/// The rank that stores logical row t of a split family: its logical page's residue owner.
++pub fn ownerOf(t: u32, psh: u32, wp: u32) u32 {
++    const pg = t >> @intCast(psh);
++    const p = schedulePeriod(wp);
++    return ownerAtResidue(wp, pg % p);
+ }
+ 
+ /// Send and receive bytes of a dense exchange of R x K entries.
+-pub fn denseBytes(rows: u32, k: u32, row_bytes: u32, world: u32) struct { send: u64, recv: u64 } {
++pub fn denseBytes(rows: u32, k: u32, row_bytes: u32, wp: u32) struct { send: u64, recv: u64 } {
+     const s = @as(u64, rows) * k * row_bytes;
+-    return .{ .send = s, .recv = s * world };
++    return .{ .send = s, .recv = s * worldCount(wp) };
+ }
+ 
+ /// A prefill union block: rows [a, b), m rows an owner (padded), this rank's local rows to send, the block's tokens.
+@@ -354,7 +407,8 @@ pub const max_world = 8;
+ 
+ /// Plans a segment's union exchange: blocks of rows whose (W + 1) x M rows fit the cap; O(entries + rows), no sort.
+ pub fn planUnion(gpa: std.mem.Allocator, in: UnionIn, out: *std.ArrayList(Block)) !void {
+-    if (in.world < 1 or in.world > max_world or in.rank >= in.world) return error.BadWorld;
++    const w = worldCount(in.world);
++    if (w < 1 or w > max_world or in.rank >= w) return error.BadWorld;
+     const rows: u32 = @intCast(in.sel.len / in.k);
+     // a row's mark, then its index + 1 in its owner's list (every row a selection names is in the table's pages)
+     const seen = try gpa.alloc(u32, in.table.len << @intCast(in.psh));
+@@ -363,6 +417,7 @@ pub fn planUnion(gpa: std.mem.Allocator, in: UnionIn, out: *std.ArrayList(Block)
+ }
+ 
+ fn planRange(gpa: std.mem.Allocator, in: UnionIn, seen: []u32, a: u32, b: u32, out: *std.ArrayList(Block)) !void {
++    const w = worldCount(in.world);
+     const part = in.sel[@as(usize, a) * in.k .. @as(usize, b) * in.k];
+     @memset(seen, 0);
+     for (part) |t| if (t >= 0) {
+@@ -377,8 +432,8 @@ fn planRange(gpa: std.mem.Allocator, in: UnionIn, seen: []u32, a: u32, b: u32, o
+         x.* = sizes[r];
+     };
+     var m: u32 = 1;
+-    for (sizes[0..in.world]) |sz| m = @max(m, sz);
+-    if (@as(u64, in.world + 1) * m * in.row_bytes > in.cap and b - a > 1) {
++    for (sizes[0..w]) |sz| m = @max(m, sz);
++    if (@as(u64, w + 1) * m * in.row_bytes > in.cap and b - a > 1) {
+         const h = a + (b - a) / 2;
+         try planRange(gpa, in, seen, a, h, out);
+         return planRange(gpa, in, seen, h, b, out);
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 4941a097..cc0de638 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -272,6 +272,7 @@ pub const Served = struct {
+             "TF_DSV41_DRAFT_BETA_TAIL",
+             "TF_DSV41_MARKOV_FP8",
+             "TF_DSV41_KV_SPLIT",
++            "TF_DSV41_KV_SPLIT_WEIGHTS",
+             "TF_DSV41_KV_SPLIT_COMPACT",
+             "TF_DSV41_KV_SPLIT_DEDUP",
+             "TF_DSV41_KV_SPLIT_EARLY",
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+index 2522ee23..6f1137f9 100644
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -9,6 +9,10 @@ pub fn preflight(plan: *tp.planlink.PlanLink) !void {
+     try agree(plan, identity);
+ }
+ 
++pub fn agreePair(plan: *tp.planlink.PlanLink, a: i64, b: i64) !void {
++    try agree(plan, .{ a, b });
++}
++
+ fn send(plan: *tp.planlink.PlanLink, peer: usize, words: []const i64, deadline: u64) !void {
+     try tp.sock.sendBefore(plan.fds[peer], std.mem.sliceAsBytes(words), deadline);
+ }
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index ad900117..304ac72e 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -179,7 +179,7 @@ pub const Sessions = struct {
+             // the tier's compat ident: the families' layout, the split and this rank (a file is one rank's rows)
+             var h = std.crypto.hash.sha2.Sha256.init(.{});
+             for (kx.layout.families()) |fam| h.update(std.mem.asBytes(&[_]u32{ fam.ratio, fam.row_bytes, @intFromBool(fam.split) }));
+-            h.update(std.mem.asBytes(&[_]u32{ kx.world, kx.rank, kx.pool.page }));
++            h.update(std.mem.asBytes(&[_]u32{ kx.world, kx.rank, kx.pool.page, kx.worldPacked() }));
+             const checkpoint = shape.checkpoint orelse return error.MissingCheckpointIdentity;
+             const identity = @import("session_identity.zig");
+             const semantics = identity.semantics(.{ .config = f.cfg.*, .options = f.opts, .mode = pf.state(f).mode, .ds_blocks = shape.ds_blocks });
+@@ -248,6 +248,14 @@ pub const Sessions = struct {
+     pub fn drain(s: *Sessions) !void {
+         try s.f.runner.stream.synchronize();
+         try s.kx.dev.io.synchronize();
++        if (s.disk != null) {
++            const parked = s.store.parkAll() catch |err| blk: {
++                if (!quiet) std.log.scoped(.dsv41).warn("sessions: park-on-stop incomplete ({t})", .{err});
++                break :blk 0;
++            };
++            if (!quiet and parked > 0 and s.f.comm.rank() == 0)
++                std.log.scoped(.dsv41).info("sessions: parked {d} RAM conversation(s) to NVMe on shutdown", .{parked});
++        }
+         try s.store.settleAll();
+     }
+     pub fn close(s: *Sessions) !void {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 32b520e2..a0c5a2eb 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -80,6 +80,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_ENGRAM_URING", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ENGRAM_REAP_BATCH", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_SPLIT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_KV_SPLIT_WEIGHTS", .scope = .dsv41, .kind = .path, .forms = "comma-separated positive integer rank weights whose normalized sum is <= 8 (e.g. 1,3)" },
+     .{ .name = "TF_DSV41_NEEDS_POOL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_SPLIT_DEDUP", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_SPLIT_EARLY", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+diff --git a/zig/src/sessions/disk_pages.zig b/zig/src/sessions/disk_pages.zig
+index aef9895e..5cccb78d 100644
+--- a/zig/src/sessions/disk_pages.zig
++++ b/zig/src/sessions/disk_pages.zig
+@@ -11,20 +11,45 @@ pub const ReadSink = struct {
+     rank: u32,
+     /// per family: family-tensor pages for logical pages [0, npages)
+     pages: []const []const u32,
++    sched: pool_mod.Schedule = .{},
++
++    pub fn schedule(sink: *const ReadSink) pool_mod.Schedule {
++        return if (sink.world > 1 and sink.sched.counts[0] != 0) sink.sched else pool_mod.Schedule.even(sink.world);
++    }
+ };
+ 
+ /// Owned (this rank's) logical pages of family f in [first, k): the file's index of logical page k.
+ pub fn ownedIn(f: Family, sink: *const ReadSink, first: u32, k: u32) u32 {
+     if (!(f.split and sink.world > 1)) return k - first;
++    const sc = sink.schedule();
+     var by: [pool_mod.max_world]u32 = undefined;
+-    pool_mod.span(first, k, sink.world, &by);
+-    return by[sink.rank];
++    pool_mod.span(first, k, sc.period, &by);
++    var n: u32 = 0;
++    for (0..sc.period) |c| if (sc.owners[c] == sink.rank) {
++        n += by[c];
++    };
++    return n;
+ }
+ 
+ /// The logical page of a family's j-th stored page of a file that starts at first.
+ pub fn logicalOf(f: Family, sink: *const ReadSink, first: u32, j: u32) u32 {
+     if (!(f.split and sink.world > 1)) return first + j;
+-    const w = sink.world;
+-    const r0 = first + (sink.rank + w - first % w) % w; // the first owned logical page at or after first
+-    return r0 + j * w;
++    const sc = sink.schedule();
++    const P: u32 = sc.period;
++    const cnt: u32 = sc.counts[sink.rank];
++    var pre: [pool_mod.max_world]u32 = undefined;
++    pool_mod.span(0, first, P, &pre);
++    var base_j: u32 = 0;
++    for (0..P) |c| if (sc.owners[c] == sink.rank) {
++        base_j += pre[c];
++    };
++    const abs_j = base_j + j;
++    const cyc = abs_j / cnt;
++    const rem = abs_j % cnt;
++    var seen: u32 = 0;
++    for (0..P) |c| if (sc.owners[c] == sink.rank) {
++        if (seen == rem) return cyc * P + @as(u32, @intCast(c));
++        seen += 1;
++    };
++    unreachable;
+ }
+diff --git a/zig/src/sessions/pool.zig b/zig/src/sessions/pool.zig
+index 85ee2c48..3a23aa66 100644
+--- a/zig/src/sessions/pool.zig
++++ b/zig/src/sessions/pool.zig
+@@ -3,7 +3,88 @@
+ const std = @import("std");
+ const FreeSet = @import("freeset.zig").FreeSet;
+ 
+-pub const Error = error{ PoolExhausted, PastCapacity, SlotNotEmpty, DoubleFree, BadPool, ResidueMismatch } || std.mem.Allocator.Error;
++pub const Error = error{ PoolExhausted, PastCapacity, SlotNotEmpty, DoubleFree, BadPool, ResidueMismatch, BadSchedule } || std.mem.Allocator.Error;
++
++pub const max_world = 8;
++
++/// Periodic logical-page ownership across TP ranks (default even: period = world, owners[r] = r; e.g. "1,3" -> period 4, [0,1,1,1]).
++pub const Schedule = struct {
++    period: u8 = 1,
++    owners: [max_world]u8 = .{ 0, 1, 2, 3, 4, 5, 6, 7 },
++    counts: [max_world]u8 = @splat(0),
++    sub_idx: [max_world]u8 = @splat(0),
++
++    pub fn even(world: u32) Schedule {
++        const w = @min(@max(world, 1), max_world);
++        var s: Schedule = .{ .period = @intCast(w) };
++        for (0..w) |r| {
++            s.owners[r] = @intCast(r);
++            s.counts[r] = 1;
++            s.sub_idx[r] = 0;
++        }
++        return s;
++    }
++
++    pub fn fromWeights(world: u32, weights: []const u8) error{BadSchedule}!Schedule {
++        if (world == 0 or world > max_world or weights.len != world) return error.BadSchedule;
++        if (world == 1) return even(1);
++        var w: [max_world]u8 = @splat(0);
++        for (weights, 0..) |x, i| {
++            if (x == 0) return error.BadSchedule;
++            w[i] = x;
++        }
++        var g: u32 = w[0];
++        for (w[1..world]) |x| g = std.math.gcd(g, @as(u32, x));
++        var sum: u32 = 0;
++        for (0..world) |i| {
++            w[i] = @intCast(@as(u32, w[i]) / g);
++            sum += w[i];
++        }
++        if (sum > max_world) return error.BadSchedule;
++        if (sum == world) return even(world);
++        var s: Schedule = .{ .period = @intCast(sum) };
++        var at: usize = 0;
++        for (0..world) |r| {
++            s.counts[r] = w[r];
++            var j: u8 = 0;
++            while (j < w[r]) : (j += 1) {
++                s.owners[at] = @intCast(r);
++                s.sub_idx[at] = j;
++                at += 1;
++            }
++        }
++        return s;
++    }
++
++    pub fn parse(world: u32, raw: []const u8) error{BadSchedule}!Schedule {
++        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
++        if (trimmed.len == 0) return even(world);
++        var w: [max_world]u8 = @splat(0);
++        var n: usize = 0;
++        var it = std.mem.tokenizeAny(u8, trimmed, ",: ");
++        while (it.next()) |tok| {
++            if (n >= max_world) return error.BadSchedule;
++            w[n] = std.fmt.parseInt(u8, tok, 10) catch return error.BadSchedule;
++            n += 1;
++        }
++        return fromWeights(world, w[0..n]);
++    }
++
++    pub fn isEven(s: Schedule, world: u32) bool {
++        if (world <= 1) return true;
++        if (s.period != world) return false;
++        for (0..world) |r| if (s.owners[r] != r or s.counts[r] != 1) return false;
++        return true;
++    }
++
++    /// Packs world (bits 0..3), period (bits 4..7, 0 when even), and owners[0..period] (bits 8..31, 3 bits each).
++    pub fn packWorld(s: Schedule, world: u32) u32 {
++        if (world <= 1 or s.isEven(world)) return world;
++        var v: u32 = (world & 0xF) | (@as(u32, s.period & 0xF) << 4);
++        for (0..s.period) |c| v |= (@as(u32, s.owners[c] & 0x7) << @intCast(8 + 3 * c));
++        return v;
++    }
++};
+ 
+ /// A cache family: rows of `row_bytes` every `ratio` tokens; `split` families shard by logical page over the ranks.
+ pub const Family = struct {
+@@ -41,6 +122,27 @@ pub const Layout = struct {
+         for (l.families) |f| b += f.pageBytes(l.page) / (if (f.split and world > 1) world else 1);
+         return b;
+     }
++
++    pub fn bytesPerTokenScheduled(l: Layout, world: u32, rank: u32, sched: Schedule) f64 {
++        if (world <= 1 or sched.counts[0] == 0 or sched.isEven(world)) return l.bytesPerToken(world);
++        const share = @as(f64, @floatFromInt(sched.counts[rank])) / @as(f64, @floatFromInt(sched.period));
++        var b: f64 = 0;
++        for (l.families) |f| {
++            const per = @as(f64, @floatFromInt(f.row_bytes)) / @as(f64, @floatFromInt(f.ratio));
++            b += if (f.split) per * share else per;
++        }
++        return b;
++    }
++
++    pub fn pageBytesScheduled(l: Layout, world: u32, rank: u32, sched: Schedule) u64 {
++        if (world <= 1 or sched.counts[0] == 0 or sched.isEven(world)) return l.pageBytes(world);
++        var b: u64 = 0;
++        for (l.families) |f| {
++            const pb = f.pageBytes(l.page);
++            b += if (f.split) (pb * sched.counts[rank]) / sched.period else pb;
++        }
++        return b;
++    }
+ };
+ 
+ pub fn pagesFor(tokens: u64, page: u32) u32 {
+@@ -56,8 +158,6 @@ pub fn span(k0: u32, k1: u32, w: u32, out: []u32) void {
+     }
+ }
+ 
+-pub const max_world = 8;
+-
+ /// A file whose logical pages [0, pages) match a slot's or entry's rows: a later park writes only past it.
+ pub const Origin = struct {
+     key: [16]u8,
+@@ -118,7 +218,7 @@ pub const Slot = struct {
+ 
+     fn reservedSpan(s: *const Slot, out: []u32) void {
+         const q = s.quota orelse 0;
+-        span(s.len, @max(s.len, q), s.pool.world, out);
++        span(s.len, @max(s.len, q), s.pool.period, out);
+     }
+ 
+     /// Maps every page holding positions < end (a no-op when they are: the common case).
+@@ -127,7 +227,7 @@ pub const Slot = struct {
+         const need = pagesFor(end, p.page);
+         if (need <= s.len) return;
+         if (need > s.max_pages) return error.PastCapacity;
+-        const w = p.world;
++        const w = p.period;
+         var before: [max_world]u32 = undefined;
+         s.reservedSpan(&before);
+         if (s.quota) |q| if (need > q) {
+@@ -161,7 +261,7 @@ pub const Slot = struct {
+         const p = s.pool;
+         var before: [max_world]u32 = undefined;
+         s.reservedSpan(&before);
+-        for (shared, 0..) |pg, k| if (pg >= p.npages or pg % p.world != k % p.world) return error.ResidueMismatch;
++        for (shared, 0..) |pg, k| if (pg >= p.npages or pg % p.period != k % p.period) return error.ResidueMismatch;
+         for (shared, 0..) |pg, k| {
+             p.hold(pg, 1, 1);
+             s.pages[k] = pg;
+@@ -178,7 +278,7 @@ pub const Slot = struct {
+     pub fn push(s: *Slot, pg: u32) Error!void {
+         if (s.len >= s.max_pages) return error.PastCapacity;
+         const p = s.pool;
+-        if (p.world > 1 and pg % p.world != s.len % p.world) return error.ResidueMismatch;
++        if (p.period > 1 and pg % p.period != s.len % p.period) return error.ResidueMismatch;
+         var before: [max_world]u32 = undefined;
+         s.reservedSpan(&before);
+         p.hold(pg, 0, 1); // the taker's hold becomes the slot's
+@@ -243,9 +343,11 @@ pub const Pool = struct {
+     /// ranks the split families are sharded over (1: every rank stores every row)
+     world: u32,
+     rank: u32,
++    period: u32 = 1,
++    sched: Schedule = .{},
+     /// the page unmapped table entries point at (all zeros: a stray read reads zeros)
+     null_page: u32,
+-    /// a split family's local page count (npages / W), its local null page and its discard page (other ranks' rows)
++    /// a split family's local page count, its local null page and its discard page (other ranks' rows)
+     local_pages: u32,
+     local_null: u32,
+     discard: u32,
+@@ -260,12 +362,20 @@ pub const Pool = struct {
+     slots: std.ArrayList(*Slot) = .empty,
+ 
+     pub fn init(gpa: std.mem.Allocator, layout: Layout, tokens: u64, world: u32, rank: u32) Error!Pool {
++        return initScheduled(gpa, layout, tokens, world, rank, Schedule.even(world));
++    }
++
++    pub fn initScheduled(gpa: std.mem.Allocator, layout: Layout, tokens: u64, world: u32, rank: u32, sched_in: Schedule) Error!Pool {
+         if (layout.page == 0 or layout.page & (layout.page - 1) != 0) return error.BadPool;
+         if (tokens % layout.page != 0 or tokens == 0) return error.BadPool;
+         if (world == 0 or world > max_world or rank >= world) return error.BadPool;
++        const sched = if (world > 1 and sched_in.counts[0] != 0) sched_in else Schedule.even(world);
++        const period: u32 = if (world > 1) sched.period else 1;
+         const npages: u32 = @intCast(tokens / layout.page);
+-        if (npages % world != 0) return error.BadPool;
++        if (period == 0 or period > max_world or npages % period != 0) return error.BadPool;
+         for (layout.families) |f| if (f.ratio == 0 or layout.page % f.ratio != 0) return error.BadPool;
++        const my_cnt: u32 = if (world > 1) sched.counts[rank] else 1;
++        const local_pages: u32 = (npages / period) * my_cnt;
+         var p: Pool = .{
+             .gpa = gpa,
+             .layout = layout,
+@@ -274,15 +384,17 @@ pub const Pool = struct {
+             .shift = @intCast(std.math.log2_int(u32, layout.page)),
+             .world = world,
+             .rank = rank,
++            .period = period,
++            .sched = sched,
+             .null_page = npages,
+-            .local_pages = npages / world,
+-            .local_null = npages / world,
+-            .discard = npages / world + 1,
++            .local_pages = local_pages,
++            .local_null = local_pages,
++            .discard = local_pages + 1,
+             .refs = &.{},
+             .slot_refs = &.{},
+         };
+         errdefer p.deinit();
+-        for (0..world) |r| p.free[r] = try FreeSet.init(gpa, npages / world);
++        for (0..period) |r| p.free[r] = try FreeSet.init(gpa, npages / period);
+         p.refs = try gpa.alloc(u16, npages);
+         @memset(p.refs, 0);
+         p.slot_refs = try gpa.alloc(u16, npages);
+@@ -296,7 +408,7 @@ pub const Pool = struct {
+             p.gpa.destroy(s);
+         }
+         p.slots.deinit(p.gpa);
+-        for (0..p.world) |r| p.free[r].deinit(p.gpa);
++        for (0..p.period) |r| p.free[r].deinit(p.gpa);
+         p.gpa.free(p.refs);
+         p.gpa.free(p.slot_refs);
+         p.* = undefined;
+@@ -314,9 +426,9 @@ pub const Pool = struct {
+ 
+     /// A free physical page for logical page k (its residue when split), held once by the caller.
+     pub fn takeAt(p: *Pool, k: u32) Error!u32 {
+-        const r = k % p.world;
++        const r = k % p.period;
+         const local = p.free[r].takeLowest() orelse return error.PoolExhausted;
+-        const pg = local * p.world + r;
++        const pg = local * p.period + r;
+         p.hold(pg, 1, 0); // the caller's hold (an entry-like holder until a slot maps it)
+         return pg;
+     }
+@@ -339,7 +451,7 @@ pub const Pool = struct {
+     fn release(p: *Pool, pg: u32, slot: u1) Error!void {
+         if (p.refs[pg] == 0) return error.DoubleFree;
+         p.hold(pg, -1, -@as(i32, slot));
+-        if (p.refs[pg] == 0) p.free[pg % p.world].give(pg / p.world) catch return error.DoubleFree;
++        if (p.refs[pg] == 0) p.free[pg % p.period].give(pg / p.period) catch return error.DoubleFree;
+     }
+ 
+     /// One more holder (a session entry or an in-flight job) of each page.
+@@ -357,23 +469,23 @@ pub const Pool = struct {
+     }
+ 
+     fn unreserve(p: *Pool, by: []const u32) void {
+-        for (0..p.world) |r| p.reserved[r] -= by[r];
++        for (0..p.period) |r| p.reserved[r] -= by[r];
+     }
+ 
+     fn addReserved(p: *Pool, by: []const u32) void {
+-        for (0..p.world) |r| p.reserved[r] += by[r];
++        for (0..p.period) |r| p.reserved[r] += by[r];
+     }
+ 
+-    /// Free pages no admission reserved (split: W x the scarcer residue, so any logical run fits).
++    /// Free pages no admission reserved (split: period x the scarcer residue, so any logical run fits).
+     pub fn available(p: *const Pool) u32 {
+         var low: u32 = std.math.maxInt(u32);
+-        for (0..p.world) |r| low = @min(low, p.free[r].count() -| p.reserved[r]);
+-        return low * p.world;
++        for (0..p.period) |r| low = @min(low, p.free[r].count() -| p.reserved[r]);
++        return low * p.period;
+     }
+ 
+     pub fn freePages(p: *const Pool) u32 {
+         var n: u32 = 0;
+-        for (0..p.world) |r| n += p.free[r].count();
++        for (0..p.period) |r| n += p.free[r].count();
+         return n;
+     }
+ 
+@@ -385,13 +497,16 @@ pub const Pool = struct {
+ 
+     /// This rank stores the split families' rows of page pg.
+     pub fn owns(p: *const Pool, pg: u32) bool {
+-        return pg != p.null_page and pg % p.world == p.rank;
++        if (pg == p.null_page) return false;
++        return if (p.world <= 1) true else p.sched.owners[pg % p.period] == p.rank;
+     }
+ 
+     /// A split family's local page of pg: its own when owned, the local null for the null page, else the discard page.
+     pub fn localPage(p: *const Pool, pg: u32) u32 {
+         if (pg == p.null_page) return p.local_null;
+-        return if (pg % p.world == p.rank) pg / p.world else p.discard;
++        if (p.world <= 1) return pg;
++        const c = pg % p.period;
++        return if (p.sched.owners[c] == p.rank) (pg / p.period) * p.sched.counts[p.rank] + p.sched.sub_idx[c] else p.discard;
+     }
+ 
+     /// The page a family's tensor indexes for physical page pg (split families: localPage).
+@@ -408,8 +523,12 @@ pub const Pool = struct {
+     pub fn familyBytes(p: *const Pool, f: Family, first: u32, n: u32) u64 {
+         if (!(f.split and p.world > 1)) return @as(u64, n) * f.pageBytes(p.page);
+         var by: [max_world]u32 = undefined;
+-        span(first, first + n, p.world, &by);
+-        return @as(u64, by[p.rank]) * f.pageBytes(p.page);
++        span(first, first + n, p.period, &by);
++        var my_pages: u64 = 0;
++        for (0..p.period) |c| if (p.sched.owners[c] == p.rank) {
++            my_pages += by[c];
++        };
++        return my_pages * f.pageBytes(p.page);
+     }
+ 
+     /// Bytes of every family's device tensor on this rank.
+@@ -421,7 +540,7 @@ pub const Pool = struct {
+ 
+     /// Pages held by session entries alone and their bytes on this rank (the residency budget's measure): O(1).
+     pub fn entryOnlyBytes(p: *const Pool) u64 {
+-        return @as(u64, p.entry_only) * p.layout.pageBytes(p.world);
++        return @as(u64, p.entry_only) * p.layout.pageBytesScheduled(p.world, p.rank, p.sched);
+     }
+ };
+ 
+@@ -482,3 +601,36 @@ test "admission without a capacity still reserves prompt, reply and slack pages"
+     try std.testing.expectEqual(@as(u32, 1), p.needPages(65, 64, 64, 1));
+     try std.testing.expectEqual(@as(u32, 0), p.needPages(0, 0, 0, 0));
+ }
++
++test "worker-heavy 1:3 schedule shards comp 25/75 with bijective localPage and exact bytesPerToken" {
++    const gpa = std.testing.allocator;
++    const sched = try Schedule.parse(2, "1,3");
++    try std.testing.expectEqual(@as(u8, 4), sched.period);
++    try std.testing.expectEqualSlices(u8, &.{ 0, 1, 1, 1 }, sched.owners[0..4]);
++    const fams = [_]Family{
++        .{ .name = "comp", .ratio = 1, .row_bytes = 1460, .split = true },
++        .{ .name = "index_k", .ratio = 1, .row_bytes = 330, .split = false },
++    };
++    const lay: Layout = .{ .families = &fams, .page = 256 };
++    try std.testing.expectApproxEqAbs(@as(f64, 695.0), lay.bytesPerTokenScheduled(2, 0, sched), 1e-9);
++    try std.testing.expectApproxEqAbs(@as(f64, 1425.0), lay.bytesPerTokenScheduled(2, 1, sched), 1e-9);
++    var p0 = try Pool.initScheduled(gpa, lay, 16 * 256, 2, 0, sched);
++    defer p0.deinit();
++    var p1 = try Pool.initScheduled(gpa, lay, 16 * 256, 2, 1, sched);
++    defer p1.deinit();
++    try std.testing.expectEqual(@as(u32, 4), p0.local_pages);
++    try std.testing.expectEqual(@as(u32, 12), p1.local_pages);
++    const s0 = try p0.newSlot(16 * 256);
++    const s1 = try p1.newSlot(16 * 256);
++    try s0.ensure(8 * 256);
++    try s1.ensure(8 * 256);
++    try std.testing.expectEqualSlices(u32, s0.mapped(), s1.mapped());
++    try std.testing.expectEqual(@as(u32, 0), s0.localTableAt(0));
++    try std.testing.expectEqual(p0.discard, s0.localTableAt(1));
++    try std.testing.expectEqual(@as(u32, 1), s0.localTableAt(4));
++    try std.testing.expectEqual(p1.discard, s1.localTableAt(0));
++    try std.testing.expectEqual(@as(u32, 0), s1.localTableAt(1));
++    try std.testing.expectEqual(@as(u32, 1), s1.localTableAt(2));
++    try std.testing.expectEqual(@as(u32, 2), s1.localTableAt(3));
++    try std.testing.expectEqual(@as(u32, 3), s1.localTableAt(5));
++}
+diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
+index 4bec3456..50255ea8 100644
+--- a/zig/src/sessions/store.zig
++++ b/zig/src/sessions/store.zig
+@@ -234,7 +234,7 @@ pub const Store = struct {
+         j.extents = try ext.toOwnedSlice(s.gpa);
+         const np = pool_mod.pagesFor(e.pos, s.pool.page);
+         j.lists = try s.familyLists(slot.mapped()[0..np], 0, false);
+-        j.sink = .{ .store = s.pages, .families = s.pool.layout.families, .page = s.pool.page, .world = s.pool.world, .rank = s.pool.rank, .pages = j.lists };
++        j.sink = .{ .store = s.pages, .families = s.pool.layout.families, .page = s.pool.page, .world = s.pool.world, .rank = s.pool.rank, .pages = j.lists, .sched = s.pool.sched };
+         try s.pending.append(s.gpa, j);
+         errdefer _ = s.pending.pop(); // a job the tier never queued must not stay where settle and deinit wait on it
+         try s.runner.?.submit(j);
+@@ -250,21 +250,23 @@ pub const Store = struct {
+             for (out[0..made]) |l| s.gpa.free(l);
+             s.gpa.free(out);
+         }
++        const p = s.pool;
+         for (fams, 0..) |f, fi| {
+-            const w = s.pool.world;
+-            const sharded = f.split and w > 1 and owned_only;
++            const sharded = f.split and p.world > 1 and owned_only;
+             var n: usize = pages.len - first;
+             if (sharded) {
+                 var by: [pool_mod.max_world]u32 = undefined;
+-                pool_mod.span(first, @intCast(pages.len), w, &by);
+-                n = by[s.pool.rank];
++                pool_mod.span(first, @intCast(pages.len), p.period, &by);
++                n = 0;
++                for (0..p.period) |c| if (p.sched.owners[c] == p.rank) {
++                    n += by[c];
++                };
+             }
+             const l = try s.gpa.alloc(u32, n);
+             var i: usize = 0;
+-            var k: usize = first;
+-            if (sharded) k = first + (s.pool.rank + w - first % w) % w;
+-            while (k < pages.len) : (k += if (sharded) w else 1) {
+-                l[i] = s.pool.familyPage(f, pages[k]);
++            for (first..pages.len) |k| {
++                if (sharded and p.sched.owners[k % p.period] != p.rank) continue;
++                l[i] = p.familyPage(f, pages[k]);
+                 i += 1;
+             }
+             out[fi] = l;
+@@ -574,6 +576,29 @@ pub const Store = struct {
+         return @import("reconcile_split.zig").reconcile(s, peer);
+     }
+ 
++    /// Flushes un-evicted RAM leaf conversations to NVMe on clean shutdown (park-on-stop).
++    pub fn parkAll(s: *Store) !u32 {
++        if (s.disk == null) return 0;
++        try s.settleAll();
++        var leaves: std.ArrayList(u32) = .empty;
++        defer leaves.deinit(s.gpa);
++        var id = s.oldest;
++        while (id != none) : (id = s.index.get(id).extra.newer) {
++            const e = s.index.get(id);
++            if (e.ram and e.extra.job == null and !e.extra.file and s.index.isLeaf(id)) {
++                try leaves.append(s.gpa, id);
++            }
++        }
++        var parked: u32 = 0;
++        for (leaves.items) |lid| {
++            if (!s.index.get(lid).ram) continue;
++            _ = try s.evict(lid);
++            if (s.index.get(lid).extra.file) parked += 1;
++        }
++        try s.settleAll();
++        return parked;
++    }
++
+     /// Idle resident chats and the pool bytes held by entries alone.
+     pub fn resident(s: *Store) struct { chats: u32, bytes: u64 } {
+         var n: u32 = 0;
+-- 
+2.50.1 (Apple Git-155)
+

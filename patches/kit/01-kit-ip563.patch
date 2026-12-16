@@ -1,0 +1,547 @@
+diff --git a/scripts/config.sh b/scripts/config.sh
+index dda3ef1..739980b 100755
+--- a/scripts/config.sh
++++ b/scripts/config.sh
+@@ -75,6 +75,8 @@ HOST="${HOST:-0.0.0.0}"
+ PORT="${PORT:-8888}"
+ CONTEXT="${CONTEXT:-1048576}"
+ POOL_TOKENS="${POOL_TOKENS:-2097152}"
++# IP-563: start.sh POOL_STEPS sets this for one boot (a rank refused the larger pool); prepare.sh and the AOT pass see it
++[[ -z "${POOL_TOKENS_STEP:-}" ]] || POOL_TOKENS="$POOL_TOKENS_STEP"
+ PARALLEL="${PARALLEL:-4}"
+ MAX_TOKENS="${MAX_TOKENS:-32768}"
+ THINKING="${THINKING:-1}"
+@@ -83,6 +85,7 @@ DRAFTS="${DRAFTS:-1}"
+ COMM_BACKEND="${COMM_BACKEND:-roce}"
+ GRAPHS="${GRAPHS:-1}"
+ KV_SPLIT="${KV_SPLIT:-0}"
++KV_SPLIT_WEIGHTS="${KV_SPLIT_WEIGHTS:-}"
+ KV_SPLIT_COMPACT="${KV_SPLIT_COMPACT:-1}"
+ KV_SPLIT_DEDUP="${KV_SPLIT_DEDUP:-1}"
+ KV_SPLIT_EARLY="${KV_SPLIT_EARLY:-1}"
+@@ -180,11 +183,17 @@ LOOKUP_MIN="${LOOKUP_MIN:-4}"
+ PREDICTION="${PREDICTION:-1}"
+ PREDICTION_MAX="${PREDICTION_MAX:-65536}"
+ VISION="${VISION:-1}"
++VISION_ON_WORKER="${VISION_ON_WORKER:-0}"
+ VISION_PORT="${VISION_PORT:-18950}"
+ VISION_ADDR="${VISION_ADDR:-127.0.0.1:$VISION_PORT}"
+ VISION_MAX_IMAGES="${VISION_MAX_IMAGES:-50}"
+ VISION_MAX_ROWS="${VISION_MAX_ROWS:-40000}"
+ VISION_CONTAINER="${VISION_CONTAINER:-dsv41-vision}"
++GLP_FILE="${GLP_FILE:-}"
++GLP_ALPHA="${GLP_ALPHA:-}"
++GLP_CAPTURE_DIR="${GLP_CAPTURE_DIR:-}"
++CARVEOUT="${CARVEOUT:-0}"
++CARVEOUT_MIB="${CARVEOUT_MIB:-}"
+ SECCOMP_IO_URING="${SECCOMP_IO_URING:-1}"
+ FLOOR_GIB="${FLOOR_GIB:-5}"
+ FLOOR_HARD_GIB="${FLOOR_HARD_GIB:-4}"
+@@ -259,6 +268,7 @@ dsv41_engine_env() {
+     "TF_DSV41_GRAMMAR=$GRAMMAR"
+     "TENSORFOLD_TOOL_GRAMMAR=0"
+     "TF_DSV41_SESSIONS=$SESSIONS"
++    "TF_DSV41_SESSION_SLOTS=${SESSION_SLOTS:-0}"
+     "TF_DSV41_SESSION_RAM_MIB=$SESSION_RAM_MIB"
+     "TF_DSV41_SESSION_DISK=/sessions"
+     "TF_DSV41_SESSION_DISK_GIB=$SESSION_DISK_GIB"
+@@ -317,6 +327,8 @@ dsv41_engine_env() {
+     "TF_DSV41_FLOOR_HARD_GIB=$FLOOR_HARD_GIB"
+   )
+   [[ -z "${SERVE_DIP_GIB:-${TF_DSV41_SERVE_DIP_GIB:-}}" ]] || _out+=("TF_DSV41_SERVE_DIP_GIB=${SERVE_DIP_GIB:-$TF_DSV41_SERVE_DIP_GIB}")
++  [[ "${CARVEOUT:-0}" != 1 ]] || _out+=("TF_CUDA_CARVEOUT=1")
++  [[ -z "${CARVEOUT_MIB:-}" ]] || _out+=("TF_CUDA_CARVEOUT_MIB=$CARVEOUT_MIB")
+   _out+=(
+     "TF_DSV41_STALL_EXIT_S=$STALL_EXIT_S"
+     "TF_TP_MAILBOX_MAX_KB=1024"
+@@ -338,6 +350,10 @@ dsv41_engine_env() {
+     "TF_DSV41_VISION_MAX_IMAGES=$VISION_MAX_IMAGES"
+     "TF_DSV41_VISION_MAX_ROWS=$VISION_MAX_ROWS"
+   )
++  [[ -z "${KV_SPLIT_WEIGHTS:-}" ]] || _out+=("TF_DSV41_KV_SPLIT_WEIGHTS=$KV_SPLIT_WEIGHTS")
++  [[ -z "${GLP_FILE:-}" ]] || _out+=("TF_DSV41_GLP=/glp/control.gguf")
++  [[ -z "${GLP_ALPHA:-}" ]] || _out+=("TF_DSV41_GLP_ALPHA=$GLP_ALPHA")
++  [[ -z "${GLP_CAPTURE_DIR:-}" ]] || _out+=("TF_DSV41_GLP_CAPTURE_DIR=/glp_capture")
+   [[ -z "$EXPERT_TOPP" ]] || _out+=("TF_DSV41_EXPERT_TOPP=$EXPERT_TOPP")
+   [[ -z "$DRAFT_TEMP_SCALE" ]] || _out+=("TF_DSV41_DRAFT_TEMP_SCALE=$DRAFT_TEMP_SCALE")
+   [[ "$PF_4K" != "1" ]] || _out+=("TF_DSV41_PF_4K=1" "TF_DSV41_PF_4K_MEMORY_OK=1")
+@@ -461,6 +477,8 @@ prepared_state() {
+      "context=$CONTEXT"
+      "pool=$POOL_TOKENS"
+      "kv_split=$KV_SPLIT"
++     "kv_split_weights=${KV_SPLIT_WEIGHTS:-}"
++     "glp=${GLP_FILE:+1}"
+      "parallel=$PARALLEL"
+      "drafts=$DRAFTS"
+      "w=$(worker_host 1)")
+diff --git a/scripts/generate_assets.sh b/scripts/generate_assets.sh
+index db345a7..70ea1d4 100755
+--- a/scripts/generate_assets.sh
++++ b/scripts/generate_assets.sh
+@@ -78,13 +78,20 @@ dsv41_engine_env AOT_ENV
+ ENV_FLAGS=()
+ for kv in "${AOT_ENV[@]}"; do ENV_FLAGS+=(-e "$kv"); done
+ 
++AOT_GLP_VOL=()
++[[ -z "${GLP_FILE:-}" ]] || AOT_GLP_VOL=(-v "$GLP_FILE:/glp/control.gguf:ro")
++log "Enumerating Triton AOT needs for rank 0 and rank 1 in parallel (CONTEXT=$CONTEXT, POOL_TOKENS=$POOL_TOKENS, SLOTS=$PARALLEL, DRAFTS=$DRAFTS)"
++pids=()
+ for r in 0 1; do
+-  log "Enumerating Triton AOT needs for rank $r (CONTEXT=$CONTEXT, POOL_TOKENS=$POOL_TOKENS, SLOTS=$PARALLEL, DRAFTS=$DRAFTS)"
+   docker run --rm --network none --user "$(id -u):$(id -g)" \
+-    "${ENV_FLAGS[@]}" -e "TF_TP_RANK=$r" \
++    "${ENV_FLAGS[@]}" "${AOT_GLP_VOL[@]}" -e "TF_TP_RANK=$r" \
+     -v "$ASSETS_DIR:/assets" \
+-    "$IMAGE" tf-dsv41-assets aot-needs /assets/sigs.json "/assets/needs-r${r}.json"
++    "$IMAGE" tf-dsv41-assets aot-needs /assets/sigs.json "/assets/needs-r${r}.json" &
++  pids+=("$!")
++done
++for pid in "${pids[@]}"; do wait "$pid"; done
+ 
++for r in 0 1; do
+   log "Compiling missing sm_121 Triton AOT cubins for rank $r"
+   docker run --rm --network none --gpus all --user "$(id -u):$(id -g)" \
+     -e HOME=/tmp -e TRITON_CACHE_DIR=/tmp/triton-cache \
+diff --git a/scripts/memguard.sh b/scripts/memguard.sh
+index a1a9791..70aa1fd 100755
+--- a/scripts/memguard.sh
++++ b/scripts/memguard.sh
+@@ -1,13 +1,18 @@
+ #!/usr/bin/env bash
+ # Memory watchdog for a DGX Spark running a rank: a Spark's GPU shares its 121 GiB with the host, so a rank that takes
+ # all of it does not get a clean CUDA out-of-memory error, the whole machine stops answering (and has to be power-cycled).
+-# This kills the rank's container (docker kill, no grace period) before the machine gets there, on either of two levels:
++# This kills the rank's container (safe-takedown.sh, graceful stop and CUDA probe) before the machine gets there, on either of two levels:
+ #   - MemAvailable under the HARD floor (default 1 GiB) in two samples in a row (0.25 s apart): at once;
+ #   - MemAvailable under the (soft) floor for HOLD seconds without once coming back over it (default 4 s): a long prompt's workspace
+ #     takes a few GiB for a moment and gives them back, which is not a rank in trouble. A dip that recovers is logged, not killed.
++# With spare (MEMGUARD_SPARE=1) the container is the last thing killed: first the largest process of this user (resident
++# memory plus GPU memory, 512 MiB or more) that is no shell, terminal, session, agent (Pi) or editor server and no part of
++# this recipe (its launcher, proxy, watchdog, this guard): a build or a tool another program ran on this Spark. The container
++# only goes when MemAvailable is not back over the floor 2 s later (0.5 s under the hard floor), after at most 3 such kills in
++# one dip, or when there is no such process.
+ # Self-contained: start.sh copies it to the worker.
+ #
+-# Usage: memguard.sh start <container> <floor GiB> <log file> <pid file> [hold seconds [hard floor GiB]]
++# Usage: memguard.sh start <container> <floor GiB> <log file> <pid file> [hold seconds [hard floor GiB [spare: 0|1]]]
+ #                                                       (replaces a guard already running for the pid file)
+ #        memguard.sh stop <pid file>
+ # The engine keeps its own reserve (TENSORFOLD_MEMORY_RESERVE_GIB, 12.2 GiB by default) free, so a healthy rank stays well
+@@ -30,8 +35,32 @@ stop_guard() {
+ # a sleep a signal ends at once (a plain sleep holds the guard's exit handler back until it is over)
+ nap() { sleep "$1" & wait $!; }
+ 
++# The process spare kills instead of the container: "pid KiB comm args" (KiB: resident plus GPU memory), or nothing.
++# MEMGUARD_SPARE_ONLY (a regular expression over the arguments, for tests) narrows the choice further.
++spare_victim() {
++  local me gpu line pid exe
++  me=$(id -u)
++  gpu=$(timeout 3 nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits 2>/dev/null | tr -d ' ')
++  while read -r line; do
++    pid=${line%% *}
++    exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || continue
++    [[ $exe == */pi-node/* ]] && continue                    # the Pi agent's own runtime
++    echo "$line"; return 0
++  done < <(ps -u "$me" -o pid=,rss=,comm=,args= 2>/dev/null | awk -v self=$$ -v gpu="$gpu" -v only="${MEMGUARD_SPARE_ONLY:-}" '
++      BEGIN { n = split(gpu, g, "\n"); for (i = 1; i <= n; i++) if (split(g[i], f, ",") == 2) gm[f[1]] = f[2] * 1024 }
++      { pid = $1; kib = $2 + gm[$1]; comm = $3
++        if (pid == self) next
++        if (comm ~ /^(pi|bash|sh|dash|zsh|fish|ssh|sshd|sudo|su|login|systemd|\(sd-pam\)|tmux.*|screen|SCREEN|dbus-.*|docker|dockerd|containerd.*|sleep|nohup|timeout|pipewire.*|wireplumber|Xorg|Xwayland|gnome-.*|gvfs.*|at-spi.*|memguard.*)$/) next
++        args = $0; sub(/^ *[0-9]+ +[0-9]+ +[^ ]+ +/, "", args)
++        if (args ~ /auth-proxy\.py|warm_ahead_proxy\.py|dsv41-watchdog\.py|vision_encoder\.py|memguard\.sh|start\.sh|wait-worker\.sh|\.vscode-server|code-server|\.cursor-server/) next
++        if (only != "" && args !~ only) next
++        if (kib < 524288) next
++        printf "%d %d %s %s\n", pid, kib, comm, substr(args, 1, 160) }' | sort -k2,2nr | head -n 10)
++}
++
+ run_guard() {
+-  local c=$1 floor_kb hard_kb log=$3 pidfile=$4 hold_us a snap now since=0 low_min=0 hard_low=0 floor_gib=$2 hold=${5:-4} hard_gib=${6:-1}
++  local c=$1 floor_kb hard_kb log=$3 pidfile=$4 hold_us a snap now since=0 since0=0 low_min=0 hard_low=0 floor_gib=$2 hold=${5:-4} hard_gib=${6:-1}
++  local spare=${7:-0} spared=0 hard v
+   floor_kb=$(awk -v g="$floor_gib" 'BEGIN {printf "%d", g * 1048576}')
+   hard_kb=$(awk -v g="$hard_gib" 'BEGIN {printf "%d", g * 1048576}')
+   hold_us=$(awk -v h="$hold" 'BEGIN {printf "%d", h * 1000000}')
+@@ -39,29 +68,40 @@ run_guard() {
+   mkdir -p "$(dirname "$log")" "$(dirname "$pidfile")"
+   echo $$ > "$pidfile"
+   trap '[[ "$(cat "$pidfile" 2>/dev/null)" == "$$" ]] && rm -f "$pidfile"; rm -f "$snap"; exit 0' TERM INT
+-  echo "$(stamp) memguard: watching $c, floor $floor_gib GiB for $hold s, hard floor $hard_gib GiB (MemAvailable $(( $(avail_kb) / 1048576 )) GiB now)" >> "$log"
++  echo "$(stamp) memguard: watching $c, floor $floor_gib GiB for $hold s, hard floor $hard_gib GiB$( [[ $spare == 1 ]] && echo ", sparing it: the largest other process first") (MemAvailable $(( $(avail_kb) / 1048576 )) GiB now)" >> "$log"
+   while nap 0.25; do
+     a=$(avail_kb)
+     now=${EPOCHREALTIME/./}
+     if (( a >= floor_kb )); then
+-      if (( since )); then
+-        echo "$(stamp) memguard: MemAvailable was under the $floor_gib GiB floor for $(( (now - since) / 1000 )) ms (lowest $(( low_min / 1024 )) MiB) and recovered: no kill" >> "$log"
++      if (( since0 && spared )); then
++        echo "$(stamp) memguard: MemAvailable back over the $floor_gib GiB floor after $(( (now - since0) / 1000 )) ms (lowest $(( low_min / 1024 )) MiB), $spared process(es) killed: container $c kept running" >> "$log"
++      elif (( since0 )); then
++        echo "$(stamp) memguard: MemAvailable was under the $floor_gib GiB floor for $(( (now - since0) / 1000 )) ms (lowest $(( low_min / 1024 )) MiB) and recovered: no kill" >> "$log"
+       fi
+-      since=0; hard_low=0; continue
++      since=0; since0=0; hard_low=0; spared=0; continue
+     fi
+-    if (( ! since )); then since=$now; low_min=$a; fi
++    if (( ! since )); then since=$now; (( since0 )) || { since0=$now; low_min=$a; }; fi
+     (( a < low_min )) && low_min=$a
+     if (( a < hard_kb )); then (( ++hard_low )); else hard_low=0; fi
+     # the hard floor needs two samples (a single read can be a glitch), the soft floor needs HOLD seconds under it throughout
+     if (( hard_low < 2 && now - since < hold_us )); then continue; fi
+-    since=0; hard_low=0
+-    # Kill first, log afterwards: on a machine that is already thrashing every command ahead of the kill costs time. The
+-    # process snapshot runs beside it (it shows who else holds the memory); docker kill fails when the container is not running.
++    hard=$(( hard_low >= 2 )); hard_low=0
++    # spare: the largest other process first; the next decision comes 2 s later (0.5 s: two more samples under the hard floor)
++    if [[ $spare == 1 ]] && (( spared < 3 )) && v=$(spare_victim) && [[ -n $v ]]; then
++      kill -9 "${v%% *}" 2>/dev/null
++      (( ++spared ))
++      echo "$(stamp) memguard: MemAvailable $(( a / 1024 )) MiB (lowest $(( low_min / 1024 )) MiB) under the $( (( hard )) && echo "$hard_gib GiB hard" || echo "$floor_gib GiB") floor: killed process $v instead of container $c ($spared of 3)" >> "$log"
++      since=$(( now - hold_us + 2000000 ))
++      continue
++    fi
++    since=0; since0=0; spared=0
++    # Stop first, log afterwards: on a machine that is already thrashing every command ahead of the kill costs time. The
++    # process snapshot runs beside it (it shows who else holds the memory); safe-takedown verifies that CUDA was released.
+     ps -eo rss,pid,comm --sort=-rss 2>/dev/null | head -6 > "$snap" &
+-    if timeout 20 docker kill "$c" >/dev/null 2>&1; then
++    if "$HOME/safe-takedown.sh" >/dev/null 2>&1; then
+       wait
+       {
+-        echo "$(stamp) memguard: MemAvailable $(( a / 1024 )) MiB (lowest $(( low_min / 1024 )) MiB) was under the $floor_gib GiB floor for $hold s or under the $hard_gib GiB hard floor: killed container $c"
++        echo "$(stamp) memguard: MemAvailable $(( a / 1024 )) MiB (lowest $(( low_min / 1024 )) MiB) was under the $floor_gib GiB floor for $hold s or under the $hard_gib GiB hard floor: stopped GPU workload for $c"
+         sed 's/^/    /' "$snap"
+       } >> "$log"
+       nap 5
+@@ -74,10 +114,11 @@ run_guard() {
+ case "${1:-}" in
+   start)
+     shift
+-    (( $# >= 4 && $# <= 6 )) || { echo "usage: memguard.sh start <container> <floor GiB> <log file> <pid file> [hold seconds [hard floor GiB]]" >&2; exit 2; }
++    (( $# >= 4 && $# <= 7 )) || { echo "usage: memguard.sh start <container> <floor GiB> <log file> <pid file> [hold seconds [hard floor GiB [spare: 0|1]]]" >&2; exit 2; }
+     [[ "$2" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "memguard: floor is a number of GiB (2 or 2.5), not $2" >&2; exit 2; }
+     [[ -z "${5:-}" || "$5" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "memguard: hold is a number of seconds, not $5" >&2; exit 2; }
+     [[ -z "${6:-}" || "$6" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "memguard: the hard floor is a number of GiB, not $6" >&2; exit 2; }
++    [[ -z "${7:-}" || "$7" =~ ^[01]$ ]] || { echo "memguard: spare is 0 or 1, not $7" >&2; exit 2; }
+     stop_guard "$4"
+     # detach: its own session, no terminal, so it outlives the ssh or shell that started it. Close fd 8, start.sh's lock
+     # (flock on STATE_DIR/start.lock): a guard that kept it would hold the lock for as long as it runs.
+diff --git a/scripts/nodes.sh b/scripts/nodes.sh
+index 4f374a3..1cc3970 100755
+--- a/scripts/nodes.sh
++++ b/scripts/nodes.sh
+@@ -355,11 +355,24 @@ await_memory() {
+   while :; do
+     HERE_GB=$(mem_available_gib)
+     WORKER_GB=$(worker 1 "$(declare -f mem_counting mem_available_gib); mem_available_gib" 2>/dev/null || echo 0)
+-    awk -v a="$HERE_GB" -v b="$WORKER_GB" -v m="$MIN_AVAIL_GIB" 'BEGIN {exit !(a >= m && b >= m)}' && return 0
++    awk -v a="$HERE_GB" -v b="$WORKER_GB" -v m="$MIN_AVAIL_GIB" 'BEGIN {exit !(a >= m && b >= m)}' && break
+     (( waited < MIN_AVAIL_WAIT_S )) || return 1
+     sleep 2
+     waited=$((waited + 2))
+   done
++  # IP-563: a stop frees ~100 GiB per Spark over tens of seconds; a boot that sizes its pool while the worker is still
++  # freeing reads up to ~1 GiB less (rank 1: 3.11 vs 2.19 GiB at the same pool). Wait until neither node gains more
++  # than MEM_SETTLE_GIB over MEM_SETTLE_S, at most MEM_SETTLE_MAX_S.
++  local h0=$HERE_GB w0=$WORKER_GB settled=0
++  while (( settled < ${MEM_SETTLE_MAX_S:-180} )); do
++    sleep "${MEM_SETTLE_S:-10}"; settled=$((settled + ${MEM_SETTLE_S:-10}))
++    HERE_GB=$(mem_available_gib)
++    WORKER_GB=$(worker 1 "$(declare -f mem_counting mem_available_gib); mem_available_gib" 2>/dev/null || echo 0)
++    awk -v a0="$h0" -v a="$HERE_GB" -v b0="$w0" -v b="$WORKER_GB" -v d="${MEM_SETTLE_GIB:-0.3}" \
++      'BEGIN {exit !(a - a0 <= d && b - b0 <= d)}' && break
++    h0=$HERE_GB; w0=$WORKER_GB
++  done
++  log "Memory settled after ${settled}s: $HERE_GB GiB here, $WORKER_GB GiB on $(worker_host 1)"
+ }
+ 
+ # The memory guard (scripts/memguard.sh) on this Spark and on the worker, which gets a copy of the script.
+diff --git a/scripts/prepare.sh b/scripts/prepare.sh
+index 0b19072..715b32c 100755
+--- a/scripts/prepare.sh
++++ b/scripts/prepare.sh
+@@ -67,8 +67,14 @@ fi
+ 
+ ident=$(image_ident "$IMAGE")
+ if [[ "$(worker_image_ident 1 "$IMAGE")" != "$ident" ]]; then
+-  log "Copying $IMAGE to $(worker_host 1) (docker save | docker load)"
+-  docker save "$IMAGE" | worker 1 docker load >/dev/null
++  _cx7="${LINK_WORKER_ADDR[1]:-${WORKER_ADDR:-}}"
++  if [[ -n "$_cx7" ]] && ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 "$_cx7" true 2>/dev/null; then
++    log "Copying $IMAGE to $(worker_host 1) over CX7 ($_cx7, docker save | docker load)"
++    docker save "$IMAGE" | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new "$_cx7" docker load >/dev/null
++  else
++    log "Copying $IMAGE to $(worker_host 1) (docker save | docker load)"
++    docker save "$IMAGE" | worker 1 docker load >/dev/null
++  fi
+   [[ "$(worker_image_ident 1 "$IMAGE")" == "$ident" ]] || die "$(worker_host 1)'s $IMAGE differs from this Spark's"
+ fi
+ log "Image $IMAGE identical on both Sparks"
+diff --git a/start.sh b/start.sh
+index b2d670b..30470cb 100755
+--- a/start.sh
++++ b/start.sh
+@@ -20,6 +20,41 @@ case "${1:-}" in
+ esac
+ 
+ DRY=0; [[ "${DRY_RUN:-0}" == 1 ]] && DRY=1
++
++# IP-563 pool step-down. POOL_STEPS="4194304 3670016 3145728" (largest first): each start tries the sizes in order and
++# moves to the next only when a rank refused the pool (PoolDoesNotFit); any other failure ends the start. A new size
++# re-prepares (the marker holds the pool) and opens a new session tier (the session key holds it too), so keep the
++# steps few. PREPARE=0 (the watchdog) starts from the size last prepared, so a relaunch reuses its assets and its tier.
++if [[ -n "${POOL_STEPS:-}" && -z "${POOL_TOKENS_STEP:-}" ]] && (( ! DRY )); then
++  steps=$POOL_STEPS
++  if [[ "${PREPARE:-auto}" == 0 ]]; then
++    last=$(grep -o "pool=[0-9]*" "$PREPARED_MARKER" 2>/dev/null | cut -d= -f2)
++    if [[ -n "$last" ]]; then
++      steps=""; for p in $POOL_STEPS; do (( p > last )) || steps+="$p "; done
++      [[ -n "$steps" ]] || steps=$POOL_STEPS
++    fi
++  fi
++  first=1
++  for p in $steps; do
++    log "pool step: starting with a pool of $p tokens"
++    out=$(mktemp)
++    set +e
++    if (( first )); then
++      POOL_TOKENS_STEP=$p "$0" ${MODE/#start/} "$@" 2>&1 | tee "$out"
++    else
++      PREPARE=auto POOL_TOKENS_STEP=$p "$0" ${MODE/#start/} "$@" 2>&1 | tee "$out"
++    fi
++    rc=${PIPESTATUS[0]}
++    set -e
++    first=0
++    if (( rc == 0 )); then rm -f "$out"; exit 0; fi
++    if ! grep -q PoolDoesNotFit "$out"; then rm -f "$out"; exit "$rc"; fi
++    rm -f "$out"
++    warn "pool step: a rank refused $p tokens (PoolDoesNotFit); stopping both ranks and stepping down"
++    ./stop.sh >/dev/null 2>&1 || true
++  done
++  die "pool step: no size in \"$steps\" fitted"
++fi
+ for v in CONTEXT POOL_TOKENS PARALLEL MAX_TOKENS; do
+   [[ "${!v}" =~ ^[1-9][0-9]*$ ]] || die "$v must be a positive integer, not ${!v}"
+ done
+@@ -106,8 +141,8 @@ done
+ 
+ if (( ! DRY )); then
+   if exists_here || exists_worker 1; then ./stop.sh; fi
+-  docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+-  worker 1 "docker rm -f '$CONTAINER_NAME' >/dev/null 2>&1; true"
++  docker rm "$CONTAINER_NAME" >/dev/null 2>&1 || true
++  worker 1 "docker rm '$CONTAINER_NAME' >/dev/null 2>&1; true"
+   if ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN; then
+     die "port $PORT is already in use: $(ss -ltnp "sport = :$PORT" 2>/dev/null | tail -n +2)"
+   fi
+@@ -148,12 +183,26 @@ foreground() {
+   exit "$code"
+ }
+ 
++if [[ "${VISION:-1}" == 1 && "${VISION_ON_WORKER:-0}" == 1 ]]; then
++  VISION_BIND_HOST="${VISION_BIND_HOST:-${LINK_WORKER_ADDR[1]:-}}"
++  [[ -n "$VISION_BIND_HOST" ]] || (( DRY )) || die "VISION_ON_WORKER=1: no CX7 worker link address detected"
++  VISION_ADDR="${VISION_BIND_HOST:-<WORKER_CX7>}:${VISION_PORT}"
++fi
++if [[ -n "${GLP_FILE:-}" ]] && (( ! DRY )); then
++  [[ -s "$GLP_FILE" ]] || die "GLP_FILE missing or empty here: $GLP_FILE"
++  worker 1 "test -s '$GLP_FILE'" || die "GLP_FILE missing or empty on $(worker_host 1): $GLP_FILE"
++fi
++if [[ -n "${GLP_CAPTURE_DIR:-}" ]] && (( ! DRY )); then
++  mkdir -p "$GLP_CAPTURE_DIR"
++fi
++
+ dsv41_engine_env ENGINE_ENV
+ MASTER_IP="${LINK_HEAD_ADDR[1]:-$MASTER_ADDR}"
+ ENGINE_ENV+=("TF_TP_MASTER=$MASTER_IP" "TF_TP_PORT=$MASTER_PORT" "TF_TP_DEVICE=0")
+ envs() { local x; for x in "$@"; do printf -- '-e %q ' "$x"; done; }
+ 
+ RUN_ARGS="--init --gpus all --ipc=host --network host --ulimit memlock=-1 --ulimit stack=67108864 --cap-add IPC_LOCK --device /dev/infiniband"
++[[ "${CARVEOUT:-0}" != 1 ]] || RUN_ARGS+=" --device /dev/dri"
+ [[ -z "$LOG_MAX_SIZE" ]] || RUN_ARGS+=" --log-driver json-file --log-opt max-size=$LOG_MAX_SIZE --log-opt max-file=$LOG_MAX_FILE"
+ 
+ SECCOMP_LOCAL="$PWD/scripts/seccomp-io-uring.json"
+@@ -193,26 +242,55 @@ step 3 "Launch: container $CONTAINER_NAME, rank 1 on $(worker_host 1), then rank
+ 
+ if [[ "${VISION:-1}" == 1 ]]; then
+   if (( DRY )); then
+-    log "[dry-run] vision sidecar $VISION_CONTAINER on 127.0.0.1:$VISION_PORT (max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS)"
++    if [[ "${VISION_ON_WORKER:-0}" == 1 ]]; then
++      log "[dry-run] vision sidecar $VISION_CONTAINER on $(worker_host 1) $VISION_ADDR (max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS)"
++    else
++      log "[dry-run] vision sidecar $VISION_CONTAINER on 127.0.0.1:$VISION_PORT (max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS)"
++    fi
+   else
+-    docker rm -f "$VISION_CONTAINER" >/dev/null 2>&1 || true
+-    log "Vision sidecar: $VISION_CONTAINER on 127.0.0.1:$VISION_PORT (up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows)"
+-    docker run -d --name "$VISION_CONTAINER" --init --gpus all --network host --memory=6g \
+-      -e VISION_PRELOAD=1 \
+-      -v "$MODEL_DIR:/model:ro" \
+-      -v "$PWD/tools/vision:/vision:ro" \
+-      --entrypoint python3 \
+-      "$IMAGE" /vision/vision_encoder.py \
+-        --model /model --host 127.0.0.1 --port "$VISION_PORT" \
+-        --max-images "$VISION_MAX_IMAGES" --max-rows "$VISION_MAX_ROWS" >/dev/null
+-    for _ in $(seq 1 60); do
+-      ss -ltn "sport = :$VISION_PORT" 2>/dev/null | grep -q LISTEN && break
+-      sleep 1
+-    done
+-    ss -ltn "sport = :$VISION_PORT" 2>/dev/null | grep -q LISTEN || die "vision sidecar failed to listen on 127.0.0.1:$VISION_PORT (check: docker logs $VISION_CONTAINER)"
++    if docker ps -a --format '{{.Names}}' | grep -qxF -- "$VISION_CONTAINER"; then
++      docker stop -t 10 "$VISION_CONTAINER" >/dev/null 2>&1 || true
++      docker rm "$VISION_CONTAINER" >/dev/null 2>&1 || true
++    fi
++    worker 1 "if docker ps -a --format '{{.Names}}' | grep -qxF -- '$VISION_CONTAINER'; then docker stop -t 10 '$VISION_CONTAINER' >/dev/null 2>&1 || true; docker rm '$VISION_CONTAINER' >/dev/null 2>&1 || true; fi" || true
++    if [[ "${VISION_ON_WORKER:-0}" == 1 ]]; then
++      log "Vision sidecar: $VISION_CONTAINER on $(worker_host 1) ($VISION_ADDR, up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows)"
++      worker 1 "mkdir -p \$HOME/.local/state/dsv41-tensorfold/vision"
++      scp -rq "$PWD/tools/vision/." "$(worker_host 1):.local/state/dsv41-tensorfold/vision/"
++      worker 1 "docker run -d --name '$VISION_CONTAINER' --init --gpus all --network host --memory=6g \
++        -e VISION_PRELOAD=1 \
++        -v $WORKER_MODEL_DIR:/model:ro \
++        -v \$HOME/.local/state/dsv41-tensorfold/vision:/vision:ro \
++        --entrypoint python3 \
++        '$IMAGE' /vision/vision_encoder.py \
++          --model /model --host '$VISION_BIND_HOST' --port '$VISION_PORT' \
++          --max-images '$VISION_MAX_IMAGES' --max-rows '$VISION_MAX_ROWS' >/dev/null"
++      for _ in $(seq 1 60); do
++        worker 1 "ss -ltn 'sport = :$VISION_PORT' 2>/dev/null | grep -q LISTEN" && break
++        sleep 1
++      done
++      worker 1 "ss -ltn 'sport = :$VISION_PORT' 2>/dev/null | grep -q LISTEN" || die "vision sidecar failed to listen on $(worker_host 1) $VISION_ADDR (check: ssh $(worker_host 1) docker logs $VISION_CONTAINER)"
++    else
++      log "Vision sidecar: $VISION_CONTAINER on 127.0.0.1:$VISION_PORT (up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows)"
++      docker run -d --name "$VISION_CONTAINER" --init --gpus all --network host --memory=6g \
++        -e VISION_PRELOAD=1 \
++        -v "$MODEL_DIR:/model:ro" \
++        -v "$PWD/tools/vision:/vision:ro" \
++        --entrypoint python3 \
++        "$IMAGE" /vision/vision_encoder.py \
++          --model /model --host 127.0.0.1 --port "$VISION_PORT" \
++          --max-images "$VISION_MAX_IMAGES" --max-rows "$VISION_MAX_ROWS" >/dev/null
++      for _ in $(seq 1 60); do
++        ss -ltn "sport = :$VISION_PORT" 2>/dev/null | grep -q LISTEN && break
++        sleep 1
++      done
++      ss -ltn "sport = :$VISION_PORT" 2>/dev/null | grep -q LISTEN || die "vision sidecar failed to listen on 127.0.0.1:$VISION_PORT (check: docker logs $VISION_CONTAINER)"
++    fi
+   fi
+ fi
+ 
++WORKER_GLP_VOL=""
++[[ -z "${GLP_FILE:-}" ]] || WORKER_GLP_VOL="-v $GLP_FILE:/glp/control.gguf:ro"
+ cmd1="tf-dsv41 follow /model /assets"
+ remote="mkdir -p $WORKER_PREPARED_DIR $WORKER_SESSIONS_DIR $WORKER_RUNTIME_CACHE_DIR && \
+   docker run -d --name $CONTAINER_NAME $RUN_ARGS $SECCOMP_ARG_WORKER \
+@@ -223,6 +301,7 @@ remote="mkdir -p $WORKER_PREPARED_DIR $WORKER_SESSIONS_DIR $WORKER_RUNTIME_CACHE
+     -v $WORKER_PREPARED_DIR:/prepared \
+     -v $WORKER_SESSIONS_DIR:/sessions \
+     -v $WORKER_RUNTIME_CACHE_DIR:/cache \
++    $WORKER_GLP_VOL \
+     $(envs "${ENGINE_ENV[@]}" "TF_TP_RANK=1" "TF_TP_ROCE_HCA=${NODE_HCAS[1]}") \
+     $(rank_nccl_env 1) \
+     $IMAGE $cmd1"
+@@ -242,6 +321,8 @@ here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL
+       -v "$PREPARED_DIR:/prepared"
+       -v "$SESSIONS_DIR:/sessions"
+       -v "$RUNTIME_CACHE_DIR:/cache")
++if [[ -n "${GLP_FILE:-}" ]]; then here+=(-v "$GLP_FILE:/glp/control.gguf:ro"); fi
++if [[ -n "${GLP_CAPTURE_DIR:-}" ]]; then here+=(-v "$GLP_CAPTURE_DIR:/glp_capture"); fi
+ if [[ "$API_KEY" == 1 ]]; then here+=(-v "$API_KEY_FILE:$API_KEY_IN_CONTAINER:ro"); fi
+ for x in "${ENGINE_ENV[@]}" "TF_TP_RANK=0" "TF_TP_ROCE_HCA=${NODE_HCAS[0]}"; do here+=(-e "$x"); done
+ rank_nccl_args 0
+diff --git a/stop.sh b/stop.sh
+index afcf554..21b1c33 100755
+--- a/stop.sh
++++ b/stop.sh
+@@ -51,9 +51,20 @@ for i in $workers; do
+     there[i]=1; any=1
+   fi
+ done
++stop_vision_all() {
++  local vc="${VISION_CONTAINER:-dsv41-vision}" i
++  if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qxF -- "$vc"; then
++    docker stop -t 10 "$vc" >/dev/null 2>&1 || true
++    docker rm "$vc" >/dev/null 2>&1 || true
++  fi
++  for i in $workers; do
++    worker "$i" "if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qxF -- '$vc'; then docker stop -t 10 '$vc' >/dev/null 2>&1 || true; docker rm '$vc' >/dev/null 2>&1 || true; fi" >/dev/null 2>&1 || true
++  done
++}
++
+ if (( here == 0 && any == 0 )); then
+   (( unknown == 0 )) || die "No container named $CONTAINER_NAME on the Sparks it could check; one it could not check may still run one"
+-  [[ "${DRY_RUN:-0}" == 1 ]] || { docker rm -f "${VISION_CONTAINER:-dsv41-vision}" >/dev/null 2>&1 || true; memguard_stop; }
++  [[ "${DRY_RUN:-0}" == 1 ]] || { stop_vision_all; memguard_stop; }
+   if (( nw <= 1 )); then log "No container named $CONTAINER_NAME on either Spark: nothing to stop"
+   else log "No container named $CONTAINER_NAME on any Spark: nothing to stop"; fi
+   exit 0
+@@ -82,32 +93,34 @@ if [[ "${DRY_RUN:-0}" == 1 ]]; then
+   (( unknown == 0 )) || exit 1                           # a warning above said which Spark could not be listed
+   exit 0
+ fi
+-log "Stopping $CONTAINER_NAME $where (up to ${STOP_TIMEOUT:-30}s)"
++STOP_WAIT="${STOP_TIMEOUT:-60}"
++log "Stopping $CONTAINER_NAME $where (up to ${STOP_WAIT}s)"
+ 
+-# each rank: stop, save its log (with the shutdown lines), give its spill files back to their directory's owner (a
+-# container started with the spill tier carries the tf.recipe.spill label; scripts/port.sh), then remove the container
++# Stop rank 0 FIRST so it sends op_stop over the TP link; rank 1 then exits follow() cleanly and runs defer m.close()
++# (Sessions.drain -> park-on-stop) instead of model_supervisor aborting on SIGTERM. Never docker rm -f GPU containers.
+ stop_here() {
+   local saved
+-  docker stop -t "${STOP_TIMEOUT:-30}" "$CONTAINER_NAME" >/dev/null 2>&1 || true
++  docker stop -t "$STOP_WAIT" "$CONTAINER_NAME" >/dev/null 2>&1 || true
+   spill_fix_container "$CONTAINER_NAME" || warn "could not give rank 0's spill files back to their directory's owner"
+   saved=$(save_log "$LOG_DIR" 0 "$CONTAINER_NAME" "$LOG_KEEP") || warn "could not save rank 0's log to $LOG_DIR"
+-  docker rm -f "$CONTAINER_NAME" >/dev/null
++  docker rm "$CONTAINER_NAME" >/dev/null
+   log "Stopped and removed rank 0 here${saved:+; its log: $saved}"
+ }
+ stop_worker() {
+   local saved h
+   h=$(worker_host "$1")
+-  worker "$1" "docker stop -t ${STOP_TIMEOUT:-30} '$CONTAINER_NAME' >/dev/null 2>&1" || true
++  # Wait briefly for rank 1 to finish its clean op_stop close() before sending SIGTERM
++  worker "$1" "for _ in \$(seq 1 30); do [[ \"\$(docker inspect -f '{{.State.Running}}' '$CONTAINER_NAME' 2>/dev/null)\" == true ]] || break; sleep 1; done; docker stop -t $STOP_WAIT '$CONTAINER_NAME' >/dev/null 2>&1 || true" || true
+   worker "$1" "$(declare -f spill_fix_target spill_fix_owner spill_fix_container); spill_fix_container '$CONTAINER_NAME'" ||
+     warn "could not give rank $1's spill files back to their directory's owner on $h"
+   saved=$(worker_save_log "$1") || warn "could not save rank $1's log on $h"
+-  worker "$1" "docker rm -f '$CONTAINER_NAME' >/dev/null" || { warn "could not stop rank $1 on $h"; return 1; }
++  worker "$1" "docker rm '$CONTAINER_NAME' >/dev/null" || { warn "could not remove rank $1 on $h"; return 1; }
+   log "Stopped and removed rank $1 on $h${saved:+; its log there: $saved}"
+ }
++if (( here )); then stop_here; fi
+ wpids=()
+ for i in $workers; do if (( there[i] )); then stop_worker "$i" & wpids+=($!); fi; done
+-if (( here )); then stop_here; fi
+-docker rm -f "${VISION_CONTAINER:-dsv41-vision}" >/dev/null 2>&1 || true
++stop_vision_all
+ failed=0
+ for p in "${wpids[@]}"; do wait "$p" || failed=1; done
+ (( failed == 0 && unknown == 0 )) || exit 1            # a warning above said what is left
+diff --git a/zig/Dockerfile b/zig/Dockerfile
+index d5fd75e..03b72a4 100755
+--- a/zig/Dockerfile
++++ b/zig/Dockerfile
+@@ -52,15 +52,19 @@ RUN cd /tensorfold && \
+     /opt/zig/zig build dsv41-serve \
+       -Dnvcc=/usr/local/cuda/bin/nvcc -Ddsv41-nvcc=/usr/local/cuda/bin/nvcc \
+       -Dtp-fatbin=/opt/tensorfold/share/tp_mailbox.fatbin -Dsm=${SM} \
+-      -Doptimize=ReleaseFast --prefix /opt/tensorfold -j4 && \
++      -Doptimize=ReleaseFast --prefix /opt/tensorfold -j12 && \
+     /opt/zig/zig build dsv41-assets dsv41-engram-pack \
+-      -Doptimize=ReleaseFast --prefix /opt/tensorfold -j4 && \
++      -Doptimize=ReleaseFast --prefix /opt/tensorfold -j12 && \
+     test -x /opt/tensorfold/bin/tensorfold-dsv41 && \
+     test -x /opt/tensorfold/bin/tf-dsv41 && \
+     test -x /opt/tensorfold/bin/tf-dsv41-token-map && \
+     test -x /opt/tensorfold/bin/tf-dsv41-assets && \
+     test -x /opt/tensorfold/bin/tf-dsv41-engram-pack
+ 
++RUN cd /tensorfold && \
++    /opt/zig/zig build test-dsv41-kv test-dsv41-glp -j12 && \
++    /opt/zig/zig test zig/src/sessions/pool.zig
++
+ # Build libtfgrammar.so (xgrammar v0.2.8) for structured output & required tool calls
+ RUN git clone -q --depth 1 --branch "${XGRAMMAR_TAG}" --recurse-submodules --shallow-submodules \
+       https://github.com/mlc-ai/xgrammar /deps/xgrammar && \

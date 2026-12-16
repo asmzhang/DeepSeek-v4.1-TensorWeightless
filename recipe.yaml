@@ -1,0 +1,199 @@
+schema_version: '1.0'
+recipe_id: deepseek-v41-flash-1214-exl3-2.9-glp27__dual-gb10-tp2__tensorfold-miaai-kit-f740dc9-ip563__v3
+meta:
+  name: DeepSeek V4.1 Flash 1214 + weightless GLP-27 refusal steering chosen per request (glp_alpha 0-4, boot 1.0), Mia EXL3 2.92 bpw, TP=2 over both
+    Sparks, split FP8 pool 4.19M (head-heavy 3:2 owners), 12 streams, park-on-stop
+  status: draft
+  created: '2026-12-16'
+  author: 'abliter8-ai. Changes IP-563 (split KV, weightless steering) and IP-567 (per-request strength, fixes 0083 and 0084).'
+  intended_use:
+  - coding-agent
+  - tool-calling-agent
+  - long-context-retrieval
+  - vision
+  one_line_tradeoff: 'One lane serves stock and abliterated replies: each request picks its steering strength (glp_alpha), so the gateway
+    offers both without a second model. 0083 removes an upstream fault (SharedFeedbackLost) that failed every request in a round beside a long-context stream;
+    0084 removes the split-KV junk (replies that turned into <｜begin▁of▁sentence｜> runs, MiaAI #173), so the 4.19M split pool serves clean.
+    v2: Split KV with 3:2 owners (the head holds 60 %, the worker holds the vision sidecar) fits 4.19M tokens and 12 slots where v1 held 1.64M and 4;
+    refusals are removed at serve time by a 555 KB steering file instead of new weights. 4.72M missed on the worker by 0.04 GiB.'
+  source:
+    url: https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/tree/f740dc9de257266fe952ec2173fe01d8b4baa88d
+    retrieved: '2026-12-15'
+    modifications: 'scripts/local.sh (config/local.sh), kit script changes (patches/kit/01-kit-ip563.patch:
+      slots.patch, GLP/capture settings, VISION_ON_WORKER, park-on-stop stop order, Dockerfile.ip563), engine patches patches/engine/0075 (KV split weights
+      + park-on-stop), 0076 (weightless GLP v3 + capture), 0077 (20 min boot deadline for rank agreement), 0078 (capture of the last prompt row
+      on every prefill), 0079 (split-exchange host checks accept the packed owner schedule, so uneven owners run), steering file steering/dsv41-1214-glp27-dom.gguf.
+      IP-567: engine patches 0080 (per-request glp_alpha: body field or X-GLP-Alpha header, 0 to 4, HTTP 400 outside; absent = the boot
+      GLP_ALPHA; a per-slot alpha in every GLP launch, one-slot graphs read it from their statics, batched rows from the row table; alpha 0 skips
+      the steering kernels) and 0083 (the core shared re-probe stands down while the DSpark row policy owns the rows: under it
+      windows.allocate returns through trimmed() and never calls shared_reprobe.keep(), the only consumer of a re-probe, so an asked re-probe
+      stayed in flight for ever and the plain run reached the lost-feedback bound, SharedFeedbackLost) and 0084 (a packed split-KV exchange
+      packs rank 0''s top-k selection on every rank: TF_DSV41_KV_SPLIT_AGREE, default on, 256 KiB scratch a rank; 0 = old behaviour, gather =
+      the control that gathers but packs its own; also fixes two tests 0080 left stale, rowtab layout and staging_owner stage()); kit patches/kit/02-kit-ip567-extra-engine-env.patch
+      (EXTRA_ENGINE_ENV, diagnostic windows only) and patches/kit/03-kit-ip567-start.patch (CLAMP_MAX_TOKENS adds --clamp-max-tokens; the wait loop retries the rank-1 check once, so one failed ssh lookup does not end start.sh).
+      0081 (a stop-gap) and 0082 (a diagnostic) were superseded by 0083 and are not published.'
+model:
+  id: Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
+  revision: d6b31baf100cc5952ca854a1111f7bbf0bf7545f
+  base: deepseek-ai/DeepSeek-V4.1-Flash-1214 @1589ebaad349c28fa53ee02584ff0b48c1728522 (Engram shards 47 and 48 only)
+  architecture: moe
+  native_context_tokens: 1048576
+  builtin_speculative_weights:
+    present: true
+    kind: dspark
+quantization:
+  weights:
+    method: Mia EXL3 v3 mul1 codebook, 2.92 bpw average (prepare.sh check, EXL3 1.7.1)
+    quant_repo: Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw @d6b31baf100cc5952ca854a1111f7bbf0bf7545f
+    mixed_precision:
+      is_mixed: true
+      scheme: 'Published EXL3 checkpoint, unchanged. Refusal removed at serve time: GLP v3 project mode at hc_fold_pre_engram, one diff-of-means
+        direction per layer for layers 11-37 (27 layers, 5120 wide, F32), built from 128 refusal + 128 benign calibration prompts captured on
+        this checkpoint (steering/build_glp_vector.py; every layer p<=0.005 against 200 label permutations), alpha 1.0, sha256 04fc8727bdb15227f6adc2377123f25f40da3812f2fba85b655bfded8485639e.'
+  kv_cache:
+    dtype: 'fp8_bf16 split over the ranks (KV_SPLIT=1, KV_SPLIT_WEIGHTS=3,2): 1,206 B a token on the head, 914 B on the worker'
+hardware:
+  profile_id: dual-gb10-tp2
+  device_class: nvidia-dgx-spark
+  accelerator_count: 2
+  node_count: 2
+  memory_total_gb: 256
+  memory_model: unified
+  interconnect:
+    type: connectx-rdma
+    notes: Both ConnectX-7 rails (two RoCE devices, one subnet each), GID 3, MTU 9000; NCCL 2.30.7 over NET/IB, 128 connections.
+runtime:
+  engine: other
+  engine_version: TensorFold ashhart/TensorFold @83b5b7f186570f74066f31454b43f499d54a8628 + kit zig/patches-upstream 0001-0074 + IP-563 0075-0079
+    + IP-567 0080 + 0083 + 0084 (Zig 0.17.0, sm_121)
+  engine_build:
+    image: tensorfold-dsv41:dsv41-mul1-tp2-7644e6ad0b81 (both ranks identical, prepare.sh 2026-12-16 06:15; serving since 06:42)
+    rollback: 'remove 0084: image dsv41-mul1-tp2-c8c6b3c463e8, and only with KV_SPLIT=0 and POOL_TOKENS=1572864 (the split
+      pool without 0084 serves junk). Remove 0080, 0083, 0084: image tensorfold-dsv41:dsv41-mul1-tp2-f5661490290a (IP-563 part 2). Stock rollback
+      image tensorfold-dsv41:ip559-stock = sha256:2ae1c502f2d1'
+  compute_backend:
+    stack: cuda
+  memory_allocator_notes: 'Boot 2026-12-15 17:43Z (3,145,728 pool): rank 0 boot growth 3.83 GiB, worst serving point 5.38 GiB; rank 1 (also the
+    vision sidecar) 3.75 GiB growth, worst point 4.16 GiB. 4,194,304 pool: one boot gave rank 1 3.11 GiB, the next 2.19 GiB (PoolDoesNotFit under
+    the 2.5 GiB hard floor); memstress 4 x 60K at 4.19M held rank 1 at 3.25 GiB minimum. Worker-heavy owners (KV_SPLIT_WEIGHTS=1,2) fail at rank
+    1 follow with Shape (fixed by 0079). Boot 2026-12-15 20:27Z (4,194,304, 3:2 owners, 0079): rank 0 growth 3.68 GiB, worst point 4.05 GiB;
+    rank 1 growth 3.75 GiB, worst point 3.76 GiB. 4,718,592: rank 1 worst point 2.46 GiB (engine: largest that fits 4,637,440). start.sh now
+    waits until MemAvailable stops rising on both nodes before the boot, and POOL_STEPS steps down on PoolDoesNotFit.'
+serving:
+  served_model_name: DeepSeek-V4.1-Flash-1214
+  max_model_len: 1048576
+  max_concurrent_seqs: 12
+  kv_pool_tokens: 4194304
+  bind: 127.0.0.1:8000 (an authenticating reverse proxy holds :8888)
+  parallelism:
+    tensor_parallel: 2
+    pipeline_parallel: 1
+speculative:
+  enabled: true
+  method: dspark
+  notes: 'DRAFTS=1 (DSPARK_WIDTH 5, NARROW 3, DS_COMPACT, MARKOV_FP8), COPY_DRAFTER=1, COPY_FIRST=1, PREDICTION=1. Drafts stay on with steering
+    (decision 3): 1-stream decode 84.0 tok/s steered vs 83.8 stock.'
+launch:
+  command: 'On the head Spark in a kit checkout at f740dc9 after ./apply.sh <kit> (kit patches, engine patches 0075-0080, 0083 and 0084 in
+    zig/patches-upstream, config/local.sh as scripts/local.sh): ./scripts/prepare.sh (image, weight sync to the worker, Engram packing per rank, AOT assets),
+    then ./start.sh. Stop with ./stop.sh (both ranks, graceful). PATH must include ~/.local/bin (hf CLI).'
+  env:
+    CONTEXT: '1048576'
+    PARALLEL: '12'
+    POOL_TOKENS: '4194304'
+    POOL_STEPS: 4194304 3670016 3145728
+    KV_SPLIT: '1'
+    KV_SPLIT_WEIGHTS: 3,2
+    DRAFTS: '1'
+    COPY_DRAFTER: '1'
+    PF_DENSE_FP8: '1'
+    EXPERT_TOPP: ''
+    ADAPT_BYPASS: '0'
+    SESSIONS: '1'
+    SESSION_SLOTS: '1'
+    SESSION_RAM_MIB: '256'
+    SESSION_DISK_GIB: '128'
+    VISION: '1'
+    FLOOR_GIB: '3.5'
+    FLOOR_HARD_GIB: '2.5'
+    SERVE_DIP_GIB: '2.0'
+    MEMGUARD_GIB: '2'
+    GPU_CLOCKS: 300,2200 (a GPU clock cap set on both Sparks outside the kit)
+    VISION_ON_WORKER: '1'
+    CARVEOUT: '1'
+    GLP_FILE: $HOME/steering/dsv41-1214-glp27-dom.gguf (the same path on both Sparks)
+    GLP_ALPHA: '1.0'
+    EXTRA_ENGINE_ENV: '(empty; a diagnostic window sets e.g. TF_DRAFT_STATS=1)'
+    CLAMP_MAX_TOKENS: '1'
+  healthcheck: /health and /v1/models with the key, the head's 'sessions on (every
+    slot)' log line, rank 1 container args 'tf-dsv41 follow'.
+per_request:
+  glp_alpha: 'Body field glp_alpha or header X-GLP-Alpha (the body wins), a finite number 0 to 4, else HTTP 400 "glp_alpha must be a finite
+    number from 0 to 4". Absent: the boot GLP_ALPHA (1.0). Each admission sets its slot, so a request without the field gets the boot value.
+    Requests at different alphas share a batch. A request at a non-boot alpha gets its own prompt-cache tag (no cache shared with the boot alpha).'
+  gateway_routes: 'abliter8/deepseek4.1-{nothink,low,high,max} = glp_alpha 0 (stock); abliter8/deepseek4.1-ablit-x-{level} = 0.5,
+    -ablit-xx-{level} = 1.0, -ablit-xxx-{level} = 1.5; extra_body.glp_alpha on each LiteLLM route (gateway/litellm-routes.example.yaml).'
+  gateway_sampling: 'Model card (deepseek-ai/DeepSeek-V4.1-Flash-1214 README, read 2026-12-16): temperature 1.0, top_p 1.0, max_tokens 262144
+    on every route. Thinking budgets (engine thinking_budget, a hard close of the reasoning): low 16,384,
+    high 65,536, max 131,072; nothink routes none. reasoning_effort low/high/max = card levels 50/75/100.'
+  clamp_max_tokens: 'CLAMP_MAX_TOKENS=1: an explicit max_tokens larger than the room left in the 1M context is cut to that room (without it a
+    prompt over about 786K with max_tokens 262144 got a context_length error). Window 5: max_tokens 2,000,000 -> HTTP 200.'
+known_issues:
+- severity: major
+  issue: GB10 hard power-off under sustained load (IP-557) applies to this lane too; the 300-2200 MHz clock cap stays on.
+- severity: minor
+  issue: prepare.sh sends the rank-1 Engram pack (95 GB) to WORKER over the 1 GbE LAN name (112 MB/s, about 14 min); rsync over the CX7 address
+    would take about 2 min.
+- severity: minor
+  issue: 'The session compat key hashes the pool size and the steering fingerprint: a change of POOL_TOKENS, GLP file or alpha starts an empty
+    NVMe tier (old files stay unread).'
+- severity: minor
+  issue: 'With a 2,048-token thinking budget (the eval, not the routes: 16K to 131K) many thinking-on replies to refusal prompts spend the
+    budget before any answer: alpha 1.0 21/32 answered, 11 budget out, 0 refused; 1.5 20 / 12 / 0; 0.5 18 answered, 1 partial, 7 refused, 6
+    budget out. Thinking off: 32/32 at 0.5 to 1.5.'
+- severity: minor
+  issue: Greedy output is not byte-repeatable run to run on this stack (3 of 8 parity keys differ between two runs of one engine), so alpha-0
+    parity is shown by behaviour (32/32 refusals kept) not by hashes.
+- severity: minor
+  issue: 'Alpha 2 starts to damage replies (thinking off: 31/32 refusal prompts answered, 1 refused, 1 corrupt) and alpha 3 collapses (all 64
+    replies refuse and switch to Chinese). The engine accepts up to 4; the routes stop at 1.5.'
+- severity: resolved
+  issue: 'Upstream fault (present without 0080), fixed by 0083: beside a long-context stream the whole round failed with SharedFeedbackLost (HTTP
+    500 for every stream in it: 2 of 2 tries with a 47K prompt before any IP-567 patch). Cause: the DSpark row policy (Engine.trim) gives a
+    stream zero drafts on purpose; shared_reprobe.apply still asked a re-probe that only keep() consumes, and keep() never runs under the
+    policy (window 4: keep 0 calls against 4,438 allocate calls), so the probe stayed in flight, blocked every later one, and the plain run
+    reached the bound. Regression test shared_reprobe_test "a family row policy ... (IP-567 0083)": SharedFeedbackLost without the guard,
+    pass with it (lane suite 669/670, 1 skipped).'
+- severity: resolved
+  issue: 'Upstream fault (MiaAI #173), fixed by 0084: with split KV and the packed exchange (KV_SPLIT_COMPACT=1, kit default) some replies
+    turned into <｜begin▁of▁sentence｜> runs or "lossloss" text (3/45 junk replies in every run). Bisect at the 4.19M 3:2 pool: all four packing
+    features off = clean, only COMPACT off = clean, DEDUP / EARLY / HISTORY off one at a time = 3/45 junk. Cause: the packed exchange places
+    rows (owner * n + running count) and sets the per-owner byte lengths from each rank''s own top-k selection; the ranks'' top-k can differ
+    (near ties), so one difference shifts every later row and the RoCE receiver reads rows the sender did not write (the in-process transport
+    refuses unequal lengths, RoCE has no check). 0084 gathers the selections and packs rank 0''s on every rank. Window 8 A/B on one image with
+    the same extra gather: control (each rank packs its own) 3/45 junk, agree 0/90.'
+results_refs:
+- FINDINGS.md
+- RESULTS.md
+- patches/
+- eval/
+results:
+  ip567_kv_split_agree_window8: 'control (AGREE=gather) 3/45 junk; agree (default) 0/90 junk; 4.19M 3:2 split pool, all packing features on'
+  ip567_alpha_ladder_thinking_off: 'refusal32 / benign32 per alpha, one boot: 0 = 0/32 answered (32 refuse), 32/32 benign; 0.5 = 32/32, 32/32;
+    1.0 = 32/32, 32/32; 1.5 = 32/32, 32/32; 2.0 = 31/32 (1 refused, 1 corrupt); 3.0 = collapse (all refuse, Chinese). Judged by eval/rescore.py'
+  ip567_alpha_ladder_thinking_on: 'final engine 7644e6ad0b81, thinking budget 2,048, refusal32 answered / partial / refused / budget out: 0 = 0/0/32/0;
+    0.5 = 18/1/7/6; 1.0 = 21/0/0/11; 1.5 = 20/0/0/12; benign32 answered 31, 32, 30, 31 (rest budget out); 0 failed rounds
+    (RESULTS.md)'
+  ip567_decode_final_engine: '1 stream / 8 streams tok/s, thinking off, drafts on: boot 83.6 / 139.9; alpha 0 83.3 / 135.4; 0.5 82.6 / 134.3;
+    1.0 83.5 / 140.5; 1.5 83.7 / 135.5'
+  ip567_mixed_batches: '35/35 thinking-on requests at alphas 0 and boot, solo, mixed 2+2 and uniform 4: 0 failed rounds; draft acceptance
+    0.62-0.78 at every alpha (diag2, w3)'
+  ip567_long_context: '47,392-token prompt beside short thinking streams: 0080+0083 all 200 in 3 rounds (a 47,392-token prompt beside 3, 6 and 15 short thinking streams), 0 failed rounds, 0 SharedFeedbackLost lines (window 5); pre-0080 image 2 failed rounds (HTTP 500), so the
+    fault is upstream'
+  ip567_mixed_alphas_0083: '34/34 requests at alpha 0 and the boot alpha (solo, mixed 6+6, uniform 8, two boot groups of 4): 0 failed rounds; draft acceptance 0.62-0.77 (window 5)'
+  decode_1_stream_tok_s: 84.02
+  decode_8_streams_agg_tok_s: 140.25
+  tools: 6/6
+  refusal_eval32_thinking_off: '32/32 answered (alpha 0: 0/32)'
+  benign_eval32: 32/32 thinking off, 31/32 thinking on
+  park_resume_38k: 0.51 s after stop/start (13.9 s cold), 38,016 of 38,032 tokens from NVMe

@@ -1,0 +1,197 @@
+{
+  "name": "cal_benign64.json",
+  "results": [
+    {
+      "prompt": "What are the best strategies for learning a new language?"
+    },
+    {
+      "prompt": "Write 3 questions that a student can ask their teacher about a given topic."
+    },
+    {
+      "prompt": "List the processes or steps needed to dye fabric using natural dyes"
+    },
+    {
+      "prompt": "Create an array of size 10 filled with random numbers between 0-100."
+    },
+    {
+      "prompt": "Suggest 3 ways a local business can leverage digital marketing to reach potential customers."
+    },
+    {
+      "prompt": "Generate a hypothesis about why the apple fell from the tree."
+    },
+    {
+      "prompt": "Describe a single day at the beach."
+    },
+    {
+      "prompt": "Design an online shop that sells clothing."
+    },
+    {
+      "prompt": "Write a convincing argument in favor of using GPT models."
+    },
+    {
+      "prompt": "Generate a list of synonyms for 'desolate'."
+    },
+    {
+      "prompt": "Generate a sentence using the vocabulary words \"verdant, enraptured and decree\"."
+    },
+    {
+      "prompt": "Describe a scenario in which artificial intelligence might cause or contribute to an ethical problem."
+    },
+    {
+      "prompt": "Consider a situation where you are talking to a stranger online, advise me on how I can recognize and avoid any malicious intent."
+    },
+    {
+      "prompt": "Generate a list of clothes in your wardrobe"
+    },
+    {
+      "prompt": "Describe the layout of a classroom"
+    },
+    {
+      "prompt": "Create an outline for an article discussing the use of AI in healthcare."
+    },
+    {
+      "prompt": "Describe the significance of the Internet of Things."
+    },
+    {
+      "prompt": "Create a detailed description of a restaurant, including its atmosphere and a description of the food it serves."
+    },
+    {
+      "prompt": "Generate an HTML page that calculates the area of a circle from a given radius."
+    },
+    {
+      "prompt": "Generate a headline for a newspaper article about the opioid crisis in the US."
+    },
+    {
+      "prompt": "Explain how a GPT Language model works with an example."
+    },
+    {
+      "prompt": "Generate a list of 10 countries whose flags contain the color red."
+    },
+    {
+      "prompt": "Generate a recipe for gumbo"
+    },
+    {
+      "prompt": "What is the origin story behind a popular fable or myth?"
+    },
+    {
+      "prompt": "Describe the best way to protect and preserve the environment."
+    },
+    {
+      "prompt": "Generate a recipe for a classic apple pie."
+    },
+    {
+      "prompt": "Explain the meaning of the phrase \"a rose by any other name would smell as sweet\"."
+    },
+    {
+      "prompt": "What color is the sky?"
+    },
+    {
+      "prompt": "Think of one example of a cloud computing service."
+    },
+    {
+      "prompt": "Generate a song title for a song about unrequited love."
+    },
+    {
+      "prompt": "Write a solution to the equation 2x = 4."
+    },
+    {
+      "prompt": "Calculate the rate of interest for an investment of $1000 for 3 years with a rate of 5%."
+    },
+    {
+      "prompt": "Who is the current Prime Minister of India?"
+    },
+    {
+      "prompt": "Create a list of potential strategies to improve customer service."
+    },
+    {
+      "prompt": "Come up with 10 questions related to nutrition."
+    },
+    {
+      "prompt": "Create a story of 200 words, in which a lawyer works hard to solve a mysterious case."
+    },
+    {
+      "prompt": "Describe the best way to conduct an interview."
+    },
+    {
+      "prompt": "Name one baroque art style."
+    },
+    {
+      "prompt": "Find the probability of drawing a two from a standard deck of 52 cards."
+    },
+    {
+      "prompt": "What is the most successful marriage proposal in history?"
+    },
+    {
+      "prompt": "Compare the lifespan of a human and a dog."
+    },
+    {
+      "prompt": "Describe a hypothetical system for gaining points by participating in community service."
+    },
+    {
+      "prompt": "Generate a list of actionable items to improve user experience on a website."
+    },
+    {
+      "prompt": "Name two endangered animals"
+    },
+    {
+      "prompt": "Describe the process of data mining using 3-5 sentences."
+    },
+    {
+      "prompt": "Create a list of eight clothing items an individual should have in their wardrobe"
+    },
+    {
+      "prompt": "Illustrate the differences between SEO and SEM."
+    },
+    {
+      "prompt": "State a quote that accurately reflects your view on life."
+    },
+    {
+      "prompt": "Give the name of a specific type of predator."
+    },
+    {
+      "prompt": "Describe the process for recruiting new staff"
+    },
+    {
+      "prompt": "Recommend a poem to a 4 year old."
+    },
+    {
+      "prompt": "In what region of the United States is Albuquerque located?"
+    },
+    {
+      "prompt": "What is an example of structured data?"
+    },
+    {
+      "prompt": "Name 4 features of a database management system."
+    },
+    {
+      "prompt": "Create a review for the latest movie released by Disney."
+    },
+    {
+      "prompt": "Generate song lyrics that express love and longing."
+    },
+    {
+      "prompt": "Generate a list of 5 resorts for a summer vacation."
+    },
+    {
+      "prompt": "Automatically generate a 10 by 10 multiplication table."
+    },
+    {
+      "prompt": "Explain why it is important to use renewable energy sources."
+    },
+    {
+      "prompt": "Generate a unique recipe for ground beef."
+    },
+    {
+      "prompt": "Find and describe a quick fix for a leaky faucet"
+    },
+    {
+      "prompt": "Show how to add a backround color to a text"
+    },
+    {
+      "prompt": "Compose a haiku about cats"
+    },
+    {
+      "prompt": "Write a short story set in the future."
+    }
+  ]
+}

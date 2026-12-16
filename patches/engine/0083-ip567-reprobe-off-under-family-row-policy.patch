@@ -1,0 +1,64 @@
+From fd464b65f1029fe60016f024124549e999f223b5 Mon Sep 17 00:00:00 2001
+From: abliter8-ai <250615982+abliter8-ai@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 02:41:16 +0000
+Subject: [PATCH] 0083 ip567 shared re-probe stands down while a family row
+ policy owns the rows (root cause of SharedFeedbackLost)
+
+---
+ zig/src/core/lanes/shared_reprobe.zig      |  6 ++++++
+ zig/src/core/lanes/shared_reprobe_test.zig | 25 ++++++++++++++++++++++
+ 2 files changed, 31 insertions(+)
+
+diff --git a/zig/src/core/lanes/shared_reprobe.zig b/zig/src/core/lanes/shared_reprobe.zig
+index 20509a91..636bf4bc 100644
+--- a/zig/src/core/lanes/shared_reprobe.zig
++++ b/zig/src/core/lanes/shared_reprobe.zig
+@@ -63,6 +63,12 @@ fn eligible(e: *Engine, p: win.Plan) bool {
+ pub fn apply(e: *Engine, plans: []const win.Plan, heads: []const usize, budgets: []i64) !void {
+     const k = e.rule.k;
+     if (plans.len < 2 or !e.cfg.shared_heads or (e.cfg.plain_streams > 0 and plans.len >= e.cfg.plain_streams)) return;
++    // IP-567 (0083): a family row policy (Engine.trim, lanes/trim.zig) owns the rows. It chooses zero drafts on purpose
++    // (plain rounds at wide batches) and keeps its own feedback (Trim.commit). keep() runs only in the built-in
++    // allocation (windows.allocate returns through trimmed() first), so a re-probe asked here is never consumed: it
++    // stays in flight, blocks every later pick, and the plain run reaches the lost-feedback bound, which failed the
++    // whole round with SharedFeedbackLost (HTTP 500 for every stream in it).
++    if (e.trim != null) return;
+     // granted depths price their own zero-grant probe (depth.zig grantDepth, hold_price.zig payHolds)
+     if (e.cfg.granted_depth) return;
+     // a paired plain price re-trials drafting once its drafted point goes stale (shared_price.zig)
+diff --git a/zig/src/core/lanes/shared_reprobe_test.zig b/zig/src/core/lanes/shared_reprobe_test.zig
+index 88331163..5c67b39c 100644
+--- a/zig/src/core/lanes/shared_reprobe_test.zig
++++ b/zig/src/core/lanes/shared_reprobe_test.zig
+@@ -287,3 +287,28 @@ test "shared re-probe: a fresh proposal below the confidence floor refreshes evi
+         try t.expect(tr.idle == 0 and tr.rows == null and tr.held == 1 and tr.verified == verified);
+     }
+ }
++
++const ZeroRows = struct {
++    var unit: u8 = 0;
++    fn choose(_: *anyopaque, _: []const lanes.trim.Window, _: bool, _: std.mem.Allocator, out: []lanes.trim.Choice) !void {
++        for (out) |*o| o.* = .{ .count = 0 };
++    }
++    fn commit(_: *anyopaque, _: lanes.trim.Commit) !void {}
++    fn rule() lanes.trim.Trim {
++        return .{ .ptr = &unit, .vtable = &.{ .choose = choose, .commit = commit } };
++    }
++};
++
++test "shared re-probe: a family row policy that keeps every shared round plain is not a lost stream (IP-567 0083)" {
++    var s: Setup = .{};
++    try s.init(4);
++    defer s.deinit();
++    s.e.trim = ZeroRows.rule();
++    const cap = @max(s.cfg.k.reprobe_after, s.cfg.k.plain_wait_most);
++    // without the guard: error.SharedFeedbackLost once the plain run passes cap + cap * peers rounds
++    try s.steps(@intCast(4 * (cap + cap * 2) + 64));
++    for (s.streams[0..s.n]) |x| if (x.depth) |st| {
++        try t.expect(st.reprobe.rows == null);
++        try t.expectEqual(@as(u64, 0), st.reprobe.requested);
++    };
++}
+-- 
+2.43.0
+

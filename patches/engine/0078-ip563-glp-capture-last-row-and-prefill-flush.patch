@@ -1,0 +1,55 @@
+diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
+index dd22ff3a..7ef02bc7 100644
+--- a/zig/kernels/cuda/deepseek_v41/glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/glue.cu
+@@ -1177,7 +1177,7 @@ dsv41_glp_post_fold(const unsigned short* __restrict__ x_in, long long xs,
+             mean[k] = __fmul_rn(__fadd_rn(__fadd_rn(__fadd_rn(y[0][k], y[1][k]), y[2][k]), y[3][k]), 0.25f);
+         }
+ 
+-        if (r == 0 && capture_row0 != nullptr) {
++        if (r == rows - 1 && capture_row0 != nullptr) {  // 0078: the window's last row (a prefill's last prompt token)
+             float* cap = capture_row0 + col;
+             *reinterpret_cast<float4*>(cap) = make_float4(mean[0], mean[1], mean[2], mean[3]);
+             *reinterpret_cast<float4*>(cap + 4) = make_float4(mean[4], mean[5], mean[6], mean[7]);
+@@ -1374,7 +1374,7 @@ dsv41_glp_final(const unsigned short* __restrict__ x_in, long long xs,
+             mean[k] = __fmul_rn(__fadd_rn(__fadd_rn(__fadd_rn(y[0][k], y[1][k]), y[2][k]), y[3][k]), 0.25f);
+         }
+ 
+-        if (r == 0 && capture_row0 != nullptr) {
++        if (r == rows - 1 && capture_row0 != nullptr) {  // 0078: the window's last row (a prefill's last prompt token)
+             float* cap = capture_row0 + col;
+             *reinterpret_cast<float4*>(cap) = make_float4(mean[0], mean[1], mean[2], mean[3]);
+             *reinterpret_cast<float4*>(cap + 4) = make_float4(mean[4], mean[5], mean[6], mean[7]);
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+index 0a087a31..c0579d53 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -316,6 +316,7 @@ pub fn prompt(f: *Forward, ids_in: []const u32) !void {
+         try segment(f, ids[at .. at + n], at + n == ids.len and st.mode == .full and !f.front_stage);
+         at += n;
+     }
++    if (f.glp) |g| try g.flushCaptureAt(f, f.slot.pos, ids.len);
+ }
+ 
+ /// TF_DSV41_PF_TBO's split of the `left` rows ahead into two segments; null when off, full mode, or under tbo_min.
+diff --git a/zig/src/families/deepseek_v41/glp.zig b/zig/src/families/deepseek_v41/glp.zig
+index ecb960d4..7820aee7 100644
+--- a/zig/src/families/deepseek_v41/glp.zig
++++ b/zig/src/families/deepseek_v41/glp.zig
+@@ -396,9 +396,15 @@ pub const State = struct {
+ 
+     /// Writes `<capture_dir>/sample_<seq:06d>.f32` ([layers, width] f32) and appends `<capture_dir>/index.jsonl` on rank 0.
+     pub fn flushCapture(s: *State, f: *Forward) !void {
++        const p = f.slot.pending orelse return;
++        return s.flushCaptureAt(f, p.start, p.n);
++    }
++
++    /// 0078: also called at the end of forward_prefill.prompt(), the path every served prefill takes.
++    pub fn flushCaptureAt(s: *State, f: *Forward, start: u64, n: usize) !void {
+         const dir = s.capture_dir orelse return;
+         const dev = s.capture_dev orelse return;
+-        const p = f.slot.pending orelse return;
++        const p = .{ .start = start, .n = n };
+         if (p.n == 0) return;
+         const nbytes = @as(usize, s.layers) * @as(usize, s.width) * 4;
+         const host = try s.gpa.alloc(u8, nbytes);

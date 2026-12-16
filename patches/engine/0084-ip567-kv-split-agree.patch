@@ -1,0 +1,317 @@
+From 8f77decb0bc0642db2820f8f4a4020f9a6e8223e Mon Sep 17 00:00:00 2001
+From: abliter8-ai <250615982+abliter8-ai@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 05:41:56 +0000
+Subject: [PATCH] 0084 ip567 packed split-KV exchange packs rank 0 selection on
+ every rank (root cause of the KV_SPLIT junk, MiaAI #173); 0080 test
+ follow-ups
+
+---
+ zig/src/families/deepseek_v41/cuda_kv.zig     |  14 +++
+ zig/src/families/deepseek_v41/kv/split.zig    |  50 +++++++-
+ .../families/deepseek_v41/kv/split_test.zig   | 109 ++++++++++++++++++
+ zig/src/families/deepseek_v41/rowtab.zig      |   2 +-
+ .../families/deepseek_v41/serve_engine.zig    |   1 +
+ .../deepseek_v41/staging_owner_test.zig       |   4 +-
+ zig/src/platform/environment_deepseek.zig     |   1 +
+ 7 files changed, 174 insertions(+), 7 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/cuda_kv.zig b/zig/src/families/deepseek_v41/cuda_kv.zig
+index da74aa04..17c1f941 100644
+--- a/zig/src/families/deepseek_v41/cuda_kv.zig
++++ b/zig/src/families/deepseek_v41/cuda_kv.zig
+@@ -182,6 +182,8 @@ pub const Kv = struct {
+     lens: ?cuda.DeviceBuffer = null,
+     /// TF_DSV41_KV_SPLIT_DEDUP's map and scratch (kv/split.zig Dedup)
+     dedup: ?cuda.DeviceBuffer = null,
++    /// TF_DSV41_KV_SPLIT_AGREE's gathered selections (kv/split.zig Agree)
++    agree: ?cuda.DeviceBuffer = null,
+     /// TF_DSV41_KV_SPLIT_HISTORY: a union that fits the cap sends the slot's owned rows (kv/split.zig HistArgs)
+     hist: bool = false,
+     stats: Stats = .{},
+@@ -221,6 +223,8 @@ pub const Kv = struct {
+             // the compact mode's transport agreement happens here, once, outside any graph
+             k.x = try kv.split.Exchange.init(comm, k.ops.kernels(), try kv.split.compactMode());
+             if ((try kv.split.dedupOn())) try k.initDedup(d, cfg.index_topk);
++            const agree = try kv.split.agreeMode();
++            if (agree != .off and k.x.compact != .off) try k.initAgree(d, cfg.index_topk, agree == .on);
+             if ((try kv.split.historyOn())) {
+                 if (runner.kernels.ops.kv_hist == null) {
+                     std.log.err("[tensorfold] TF_DSV41_KV_SPLIT_HISTORY=1: the kvsplit fatbin has no history kernels (rebuild it)", .{});
+@@ -233,6 +237,15 @@ pub const Kv = struct {
+     }
+ 
+     /// The dedup scratch: a key map over every slot's rows (ratio 1), INT_MAX; entries for 64 rows (wider: no dedup).
++    /// Every rank's selection of a row window (64 rows, the row graphs' cap; a larger window exchanges dense).
++    fn initAgree(k: *Kv, d: *const cuda.Driver, topk: u32, use: bool) !void {
++        const entries = 64 * @as(u64, topk);
++        const buf = try cuda.DeviceBuffer.alloc(d, @intCast(4 * entries * k.world));
++        k.agree = buf;
++        k.x.agree = .{ .buf = buf.ptr, .entries = entries, .use = use };
++        if (k.rank == 0) std.log.info("[tensorfold] split KV agree: {s} ({d} KiB, {d} entries a rank)", .{ if (use) "every rank packs rank 0's selection" else "selections gathered, each rank packs its own (control)", buf.len >> 10, entries });
++    }
++
+     fn initDedup(k: *Kv, d: *const cuda.Driver, topk: u32) !void {
+         if (k.runner.kernels.ops.kv_dedup == null) {
+             std.log.err("[tensorfold] TF_DSV41_KV_SPLIT_DEDUP=1: the kvsplit fatbin has no dedup kernels (rebuild it)", .{});
+@@ -272,6 +285,7 @@ pub const Kv = struct {
+         if (k.phys) |*b| b.free();
+         if (k.lens) |*b| b.free();
+         if (k.dedup) |*b| b.free();
++        if (k.agree) |*b| b.free();
+         if (k.pin_sel) |*b| b.free();
+         if (k.pin_up) |*b| b.free();
+         k.dev.deinit();
+diff --git a/zig/src/families/deepseek_v41/kv/split.zig b/zig/src/families/deepseek_v41/kv/split.zig
+index 012874f2..c2036619 100644
+--- a/zig/src/families/deepseek_v41/kv/split.zig
++++ b/zig/src/families/deepseek_v41/kv/split.zig
+@@ -93,6 +93,39 @@ pub const Dedup = struct {
+     }
+ };
+ 
++/// TF_DSV41_KV_SPLIT_AGREE's scratch: every rank's selection of a packed exchange, gathered [W, entries] int32.
++/// A packed exchange places owner o's rows by counting o's entries in the selection, and the transport moves lens[o]
++/// bytes from o. Each rank computes its own top-k, and two ranks can differ at a near tie at the cut: an entry that
++/// changes owner then moves every later row of both owners and both lengths, so a rank reads rows it did not select
++/// and, over RoCE, may wait on one rail while the peer wrote on two (dense exchanges place by list position, where a
++/// differing entry stays one row). Every rank packs rank 0's selection: the places and lengths agree by construction.
++pub const Agree = struct {
++    buf: u64,
++    entries: u64,
++    /// false (TF_DSV41_KV_SPLIT_AGREE=gather): the gather runs and each rank packs its own selection (a control)
++    use: bool = true,
++
++    /// A window whose selection fits the scratch.
++    pub fn covers(g: Agree, a: PackArgs) bool {
++        const n = @as(u64, a.rows) * a.k;
++        return n > 0 and n <= g.entries;
++    }
++};
++
++/// TF_DSV41_KV_SPLIT_AGREE: off (0), on (1, the default: rank 0's selection packed everywhere), gather (2: control).
++pub const AgreeMode = enum { off, on, gather };
++
++pub const agree_env = "TF_DSV41_KV_SPLIT_AGREE";
++
++pub fn parseAgree(text: []const u8) error{InvalidEnvironment}!AgreeMode {
++    return @fromBackingInt(@intCast(try @import("sys").environment.value(u8, agree_env, text, 1)));
++}
++
++/// The knob from the environment (unset: on).
++pub fn agreeMode() error{InvalidEnvironment}!AgreeMode {
++    return parseAgree(@import("sys").environment.Process.get(.{}, agree_env) orelse "");
++}
++
+ /// TF_DSV41_KV_SPLIT_DEDUP=1: packed exchanges send each slot's unique rows (default off).
+ pub fn dedupOn() !bool {
+     return @import("sys").environment.read(bool, "TF_DSV41_KV_SPLIT_DEDUP", false);
+@@ -480,6 +513,8 @@ pub const Exchange = struct {
+     var_ok: bool = false,
+     /// TF_DSV41_KV_SPLIT_DEDUP's scratch (null: off)
+     dedup: ?Dedup = null,
++    /// TF_DSV41_KV_SPLIT_AGREE's scratch (null: off)
++    agree: ?Agree = null,
+ 
+     /// An exchange under `mode`; every rank calls it alike outside graphs (`on` asks the communicator once).
+     pub fn init(comm: tp.Collective, kernels: Kernels, mode: Compact) !Exchange {
+@@ -494,11 +529,18 @@ pub const Exchange = struct {
+     /// The window's exchange as the knob says: densePacked where `packs`, else dense (a.lens unused then).
+     pub fn window(x: Exchange, a: PackArgs, recv: DevicePtr, stream: Stream) !void {
+         if (x.packs(@as(u64, a.rows) * a.k * a.row_bytes)) {
+-            if (x.dedup) |d| if (x.kernels.vtable.dedup) |f| if (d.covers(a)) {
+-                try f(x.kernels.ptr, d.args(a), stream);
+-                return x.comm.allGatherV(a.send, recv, @as(usize, a.rows) * a.k * a.row_bytes, a.lens, .u8, stream);
++            var p = a;
++            if (x.agree) |g| {
++                // no room for every rank's selection: dense, where a differing entry stays one row
++                if (!g.covers(a)) return x.dense(a.dense(), recv, stream);
++                try x.comm.allGather(a.sel, g.buf, 4 * @as(usize, a.rows) * a.k, .u8, stream);
++                if (g.use) p.sel = g.buf;
++            }
++            if (x.dedup) |d| if (x.kernels.vtable.dedup) |f| if (d.covers(p)) {
++                try f(x.kernels.ptr, d.args(p), stream);
++                return x.comm.allGatherV(p.send, recv, @as(usize, p.rows) * p.k * p.row_bytes, p.lens, .u8, stream);
+             };
+-            return x.densePacked(a, recv, stream);
++            return x.densePacked(p, recv, stream);
+         }
+         return x.dense(a.dense(), recv, stream);
+     }
+diff --git a/zig/src/families/deepseek_v41/kv/split_test.zig b/zig/src/families/deepseek_v41/kv/split_test.zig
+index 264812d7..f60738c5 100644
+--- a/zig/src/families/deepseek_v41/kv/split_test.zig
++++ b/zig/src/families/deepseek_v41/kv/split_test.zig
+@@ -317,6 +317,115 @@ test "packed == dedup == dense == replicated, history union: 1 / 6 / 16 rows x K
+     try tp.host.runWith(2, .{ .var_refuse = 1 }, &PCtx{ .seed = 3, .refuse = 1 }, packedRank);
+ }
+ 
++// -- TF_DSV41_KV_SPLIT_AGREE: ranks whose own selections differ -----------------------------------------------------
++
++/// Rank 0's selection, and rank me's own: the same but for entries that rank me > 0 moves to a row of another owner.
++fn agreeSel(sel: []i32, rows: u32, fpsh: u32, me: u32, every: usize) void {
++    if (me == 0) return;
++    for (sel, 0..) |*t, i| {
++        if (i % every != 3 or t.* < 0) continue;
++        const per = @as(u32, 1) << @intCast(fpsh);
++        const moved = @as(u32, @intCast(t.*)) + per; // the next page: another residue, so another owner when W > 1
++        if (moved < rows) t.* = @intCast(moved);
++    }
++}
++
++const ACtx = struct { use: bool };
++
++fn agreeRank(comm: tp.Collective, me: u32, ctx: *const ACtx) anyerror!void {
++    const gpa = testing.allocator;
++    const W = comm.world();
++    var pool = try sessions.Pool.init(gpa, .{ .families = &pfams, .page = page }, 96 * page, W, me);
++    defer pool.deinit();
++    var host = try sessions.HostPool.init(gpa, &pool);
++    defer host.deinit();
++    const lens = [_]u64{ 11 * page + 5, 3 * page, 17 * page + 40 };
++    var slots: [3]*sessions.Slot = undefined;
++    for (&slots, lens) |*s, n| {
++        s.* = try pool.newSlot(24 * page);
++        try s.*.ensure(n);
++    }
++    const fi = 0;
++    const per: u32 = page / pfams[fi].ratio;
++    const fpsh: u32 = std.math.log2_int(u32, per);
++    for (slots, 0..) |s, si| for (s.mapped(), 0..) |pg, k| {
++        if (!pool.owns(pg)) continue;
++        const v = host.pageOf(fi, pool.localPage(pg));
++        for (0..per) |r| for (0..rb) |i| {
++            v[r * rb + i] = pvalue(fi, si, k * per + r, i);
++        };
++    };
++    const pts = 24;
++    var tables: [3 * pts]i32 = undefined;
++    for (slots, 0..) |s, si| for (0..pts) |k| {
++        tables[si * pts + k] = @intCast(s.localTableAt(@intCast(k)));
++    };
++    var prng = std.Random.DefaultPrng.init(7);
++    const rnd = prng.random();
++    const R = 6;
++    const K = 512;
++    const n = R * K;
++    var rslot: [R]i32 = undefined;
++    for (&rslot, 0..) |*s, r| s.* = @intCast(r % 3);
++    const want = try gpa.alloc(i32, n); // rank 0's
++    defer gpa.free(want);
++    for (want, 0..) |*t, i| {
++        const rows: u32 = @intCast(lens[@intCast(rslot[i / K])] / pfams[fi].ratio);
++        t.* = if (rnd.uintLessThan(u32, 8) == 0) -1 else @intCast(rnd.uintLessThan(u32, rows));
++    }
++    const own = try gpa.dupe(i32, want);
++    defer gpa.free(own);
++    for (0..R) |r| agreeSel(own[r * K ..][0..K], @intCast(lens[@intCast(rslot[r])] / pfams[fi].ratio), fpsh, me, 37);
++    const g = try gpa.alloc(i32, W * n);
++    defer gpa.free(g);
++    const send = try gpa.alloc(u8, n * rb);
++    defer gpa.free(send);
++    const recv = try gpa.alloc(u8, W * n * rb);
++    defer gpa.free(recv);
++    @memset(recv, 0xEE);
++    const tok = try gpa.alloc(i32, n);
++    defer gpa.free(tok);
++    var plens: [split.max_world]i32 = @splat(-7);
++    var hk: split.HostKernels = .{};
++    var x = try split.Exchange.init(comm, hk.kernels(), .force);
++    x.agree = .{ .buf = @intFromPtr(g.ptr), .entries = n, .use = ctx.use };
++    const da: split.DenseArgs = .{ .sel = @intFromPtr(own.ptr), .rows = R, .k = K, .table = @intFromPtr(&tables), .pts = pts, .rslot = @intFromPtr(&rslot), .psh = fpsh, .base = @intFromPtr(host.tensors[fi].ptr), .row_bytes = rb, .world = W, .send = @intFromPtr(send.ptr), .tok = @intFromPtr(tok.ptr) };
++    // the control: each rank packs its own selection; the in-process transport refuses the unequal lengths (a rank
++    // that sees them first aborts the others), where RoCE moves them without a check
++    if (!ctx.use) {
++        x.window(split.PackArgs.of(da, me, @intFromPtr(&plens)), @intFromPtr(recv.ptr), null) catch |e| return testing.expect(e == error.Invalid or e == error.Aborted);
++        return error.TestUnexpectedResult;
++    }
++    try x.window(split.PackArgs.of(da, me, @intFromPtr(&plens)), @intFromPtr(recv.ptr), null);
++    var count: [split.max_world]u32 = @splat(0);
++    for (want, tok, 0..) |t, o, i| {
++        if (t < 0) {
++            try testing.expectEqual(@as(i32, -1), o);
++            continue;
++        }
++        const ow = split.ownerOf(@intCast(t), fpsh, W);
++        try testing.expectEqual(@as(i32, @intCast(ow * n + count[ow])), o);
++        count[ow] += 1;
++        for (recv[@as(usize, @intCast(o)) * rb ..][0..rb], 0..) |b, j| try testing.expectEqual(pvalue(fi, @intCast(rslot[i / K]), @intCast(t), j), b);
++    }
++    for (0..W) |o| try testing.expectEqual(@as(i32, @intCast(count[o] * rb)), plens[o]);
++}
++
++test "TF_DSV41_KV_SPLIT_AGREE: ranks whose selections differ read rank 0's rows; packing their own, the lengths differ" {
++    for ([_]u32{ 2, 3 }) |w| {
++        try tp.host.run(w, &ACtx{ .use = true }, agreeRank);
++        try tp.host.run(w, &ACtx{ .use = false }, agreeRank);
++    }
++}
++
++test "TF_DSV41_KV_SPLIT_AGREE values" {
++    try testing.expectEqual(split.AgreeMode.on, try split.parseAgree(""));
++    try testing.expectEqual(split.AgreeMode.off, try split.parseAgree("0"));
++    try testing.expectEqual(split.AgreeMode.on, try split.parseAgree(" ON "));
++    try testing.expectEqual(split.AgreeMode.gather, try split.parseAgree("gather"));
++    try testing.expectError(error.InvalidEnvironment, split.parseAgree("3"));
++}
++
+ test "TF_DSV41_KV_SPLIT_COMPACT values" {
+     try testing.expectEqual(split.Compact.off, try split.parseCompact(""));
+     try testing.expectEqual(split.Compact.off, try split.parseCompact("0"));
+diff --git a/zig/src/families/deepseek_v41/rowtab.zig b/zig/src/families/deepseek_v41/rowtab.zig
+index 58106962..1cf4b0b5 100644
+--- a/zig/src/families/deepseek_v41/rowtab.zig
++++ b/zig/src/families/deepseek_v41/rowtab.zig
+@@ -221,7 +221,7 @@ test "rowtab: a mix packed into forwards under the row cap, each segment whole"
+ }
+ 
+ test "rowtab: the device table's layout" {
+-    try testing.expectEqual(@as(usize, 8 * 6 * 64 + 4 * 64), tableBytes(64));
++    try testing.expectEqual(@as(usize, 8 * 6 * 64 + 4 * 64 + 4 * 64), tableBytes(64)); // + the GLP alpha a row (IP-567)
+     try testing.expectEqual(@as(usize, 512), colOffset(.pos, 64));
+     try testing.expectEqual(@as(usize, 3072), rslot32Offset(64));
+     try testing.expectEqual(@as(usize, 3072 + 256), alphaOffset(64));
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index cc0de638..b7b53d82 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -277,6 +277,7 @@ pub const Served = struct {
+             "TF_DSV41_KV_SPLIT_DEDUP",
+             "TF_DSV41_KV_SPLIT_EARLY",
+             "TF_DSV41_KV_SPLIT_HISTORY",
++            "TF_DSV41_KV_SPLIT_AGREE",
+             "TF_DSV41_ENGRAM_WKV_SHARD",
+             "TF_TP_ROCE_CHUNKED_KB",
+             "TF_TP_MAILBOX_MAX_KB",
+diff --git a/zig/src/families/deepseek_v41/staging_owner_test.zig b/zig/src/families/deepseek_v41/staging_owner_test.zig
+index 07d1ff1b..3c09853c 100644
+--- a/zig/src/families/deepseek_v41/staging_owner_test.zig
++++ b/zig/src/families/deepseek_v41/staging_owner_test.zig
+@@ -12,11 +12,11 @@ test "Draft state: row-table copy errors retain staging before a retry or close"
+     }
+     const mix = [_]@import("rowtab.zig").Seg{.{ .slot = 0, .start = 0, .rows = 1 }};
+     mock.fail_copy = true;
+-    try std.testing.expectError(error.NotReady, table.stage(stream, &mix, &.{7}, 1, 1));
++    try std.testing.expectError(error.NotReady, table.stage(stream, &mix, &.{7}, 1, 1, &.{}));
+     const before = try std.testing.allocator.dupe(u8, mock.pinned.?);
+     defer std.testing.allocator.free(before);
+     mock.fail_sync = true;
+-    try std.testing.expectError(error.NotReady, table.stage(stream, &mix, &.{9}, 1, 1));
++    try std.testing.expectError(error.NotReady, table.stage(stream, &mix, &.{9}, 1, 1, &.{}));
+     try std.testing.expectEqualSlices(u8, before, mock.pinned.?);
+     try std.testing.expectEqual(@as(usize, 0), mock.early_free);
+ }
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index 12fbbce6..bc973c27 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -132,6 +132,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_BOOT_GROWTH_GIB", .scope = .dsv41, .kind = .real, .trim = " \t\r\n", .forms = "a finite number from 0 (default existing budget)" },
+             .{ .name = "TF_DSV41_SERVE_DIP_GIB", .scope = .dsv41, .kind = .real, .trim = " \t\r\n", .forms = "a finite number from 0 (default existing budget)" },
+             .{ .name = "TF_DSV41_BOOT_MEASURED", .scope = .dsv41, .kind = .word, .words = &.{ "auto", "1", "on", "yes", "true", "0", "off", "no", "false" }, .word_values = &.{ 0, 1, 1, 1, 1, 2, 2, 2, 2 }, .fold = true, .trim = " \t\r\n", .word_fallback = 0, .forms = "auto or 1 or on or yes or true or 0 or off or no or false" },
++            .{ .name = "TF_DSV41_KV_SPLIT_AGREE", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "no", "false", "1", "on", "yes", "true", "gather" }, .word_values = &.{ 0, 0, 0, 0, 1, 1, 1, 1, 2 }, .fold = true, .trim = " \t", .forms = "0 or off or no or false or 1 or on or yes or true or gather" },
+             .{ .name = "TF_DSV41_KV_SPLIT_COMPACT", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "no", "false", "1", "on", "yes", "true", "force" }, .word_values = &.{ 0, 0, 0, 0, 1, 1, 1, 1, 2 }, .fold = true, .trim = " \t", .forms = "0 or off or no or false or 1 or on or yes or true or force" },
+             .{ .name = "TF_DSV41_PREFILL_CHUNK", .scope = .dsv41, .kind = .u32, .min = 32, .max = 4096, .step = 16, .trim = " ", .forms = "a whole count 32..4096, a multiple of 16 (default automatic)" },
+             .{ .name = "TF_DSV41_CALIB_BUDGET_MS", .scope = .dsv41, .kind = .u32, .trim = " \t\r\n", .max = 600000, .forms = "whole milliseconds from 0 to 600000 (0: no limit)" },
+-- 
+2.43.0
+

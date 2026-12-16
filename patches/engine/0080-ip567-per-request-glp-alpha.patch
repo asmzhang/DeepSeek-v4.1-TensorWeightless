@@ -1,0 +1,1151 @@
+diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
+index 7ef02bc7..11206c86 100644
+--- a/zig/kernels/cuda/deepseek_v41/glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/glue.cu
+@@ -1111,14 +1111,15 @@ __device__ __forceinline__ uint4 glp_pack8(const float (&f)[8]) {
+ 
+ // Fused mHC post-only + GLP spec_version 3 fold projection (hc_fold_pre_engram) + optional DSpark tap + optional row-0 capture (0076).
+ // Grid: (rows, 1, 1), Block: (640, 1, 1) -> 640 * 8 = 5120 cols (1 CTA/row, register-resident).
+-// Bit-for-bit identical to mhc_cuda.cu / mhc_pf.cu post1 + tap when alpha == 0 or dir == nullptr.
++// Bit-for-bit identical to mhc_cuda.cu / mhc_pf.cu post1 + tap when the row's alpha == 0 or dir == nullptr.
+ extern "C" __global__ void __launch_bounds__(640)
+ dsv41_glp_post_fold(const unsigned short* __restrict__ x_in, long long xs,
+                     unsigned short* __restrict__ x_out,
+                     const unsigned short* __restrict__ g, long long gr, int world,
+                     const float* __restrict__ post,
+                     const float* __restrict__ comb,
+-                    const float* __restrict__ dir, float alpha,
++                    const float* __restrict__ dir,
++                    const float* __restrict__ alpha, int alpha_per_row,
+                     unsigned short* __restrict__ tap, long long ts,
+                     float* __restrict__ capture_row0,
+                     int rows, int D) {
+@@ -1127,6 +1128,9 @@ dsv41_glp_post_fold(const unsigned short* __restrict__ x_in, long long xs,
+ 
+     const int r = blockIdx.x;
+     if (r >= rows) return;
++    // IP-567: this row's strength (alpha_per_row: one a row, else alpha[0]); 0 keeps the row bit-identical to the
++    // unsteered path (the projection branch below is skipped for the whole CTA, so its barriers stay uniform)
++    const float a = (dir != nullptr && alpha != nullptr) ? __ldg(alpha + (alpha_per_row ? r : 0)) : 0.0f;
+     const int tid = threadIdx.x;
+     const int warp = tid >> 5;
+     const int lane = tid & 31;
+@@ -1183,7 +1187,7 @@ dsv41_glp_post_fold(const unsigned short* __restrict__ x_in, long long xs,
+             *reinterpret_cast<float4*>(cap + 4) = make_float4(mean[4], mean[5], mean[6], mean[7]);
+         }
+ 
+-        if (dir != nullptr && alpha != 0.0f) {
++        if (a != 0.0f) {
+             const float4 d0 = __ldg(reinterpret_cast<const float4*>(dir + col));
+             const float4 d1 = __ldg(reinterpret_cast<const float4*>(dir + col + 4));
+             dv[0] = d0.x; dv[1] = d0.y; dv[2] = d0.z; dv[3] = d0.w;
+@@ -1193,7 +1197,7 @@ dsv41_glp_post_fold(const unsigned short* __restrict__ x_in, long long xs,
+         }
+     }
+ 
+-    if (dir != nullptr && alpha != 0.0f) {
++    if (a != 0.0f) {
+         for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+         if (lane == 0) s_warp[warp] = acc;
+         __syncthreads();
+@@ -1204,7 +1208,7 @@ dsv41_glp_post_fold(const unsigned short* __restrict__ x_in, long long xs,
+         }
+         __syncthreads();
+         if (active) {
+-            const float coef = alpha * s_dot;
++            const float coef = a * s_dot;
+ #pragma unroll
+             for (int s = 0; s < 4; ++s) {
+ #pragma unroll
+@@ -1233,17 +1237,23 @@ dsv41_glp_post_fold(const unsigned short* __restrict__ x_in, long long xs,
+ }
+ 
+ // Companion o_proj writer projection after TP allGather (0076):
+-// Sums recv[0..world-1, r, :] -> full, projects full -= alpha * (full . dir) * dir, writes bf16(full) to recv[0] and zeros recv[1..world-1].
++// Sums recv[0..world-1, r, :] -> full, projects full -= a * (full . dir) * dir (a: the row's alpha), writes bf16(full) to recv[0] and zeros recv[1..world-1].
+ // Grid: (rows, 1, 1), Block: (640, 1, 1).
+ extern "C" __global__ void __launch_bounds__(640)
+ dsv41_glp_attn(unsigned short* __restrict__ recv, long long gr, int world,
+-               const float* __restrict__ dir, float alpha,
++               const float* __restrict__ dir,
++                    const float* __restrict__ alpha, int alpha_per_row,
+                int rows, int D) {
+     __shared__ float s_warp[20];
+     __shared__ float s_dot;
+ 
+     const int r = blockIdx.x;
+     if (r >= rows) return;
++    // IP-567: this row's strength (alpha_per_row: one a row, else alpha[0]); 0 keeps the row bit-identical to the
++    // unsteered path (the projection branch below is skipped for the whole CTA, so its barriers stay uniform)
++    const float a = (dir != nullptr && alpha != nullptr) ? __ldg(alpha + (alpha_per_row ? r : 0)) : 0.0f;
++    // a == 0: the row's parts stay as the exchange left them (hc_ffn sums them, as with no launch); whole CTA
++    if (a == 0.0f) return;
+     const int tid = threadIdx.x;
+     const int warp = tid >> 5;
+     const int lane = tid & 31;
+@@ -1265,7 +1275,7 @@ dsv41_glp_attn(unsigned short* __restrict__ recv, long long gr, int world,
+ #pragma unroll
+         for (int k = 0; k < 8; ++k) full[k] = bf(to_bf(full[k]));
+ 
+-        if (dir != nullptr && alpha != 0.0f) {
++        if (a != 0.0f) {
+             const float4 d0 = __ldg(reinterpret_cast<const float4*>(dir + col));
+             const float4 d1 = __ldg(reinterpret_cast<const float4*>(dir + col + 4));
+             dv[0] = d0.x; dv[1] = d0.y; dv[2] = d0.z; dv[3] = d0.w;
+@@ -1275,7 +1285,7 @@ dsv41_glp_attn(unsigned short* __restrict__ recv, long long gr, int world,
+         }
+     }
+ 
+-    if (dir != nullptr && alpha != 0.0f) {
++    if (a != 0.0f) {
+         for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+         if (lane == 0) s_warp[warp] = acc;
+         __syncthreads();
+@@ -1286,7 +1296,7 @@ dsv41_glp_attn(unsigned short* __restrict__ recv, long long gr, int world,
+         }
+         __syncthreads();
+         if (active) {
+-            const float coef = alpha * s_dot;
++            const float coef = a * s_dot;
+ #pragma unroll
+             for (int k = 0; k < 8; ++k) full[k] = bf(to_bf(full[k] - coef * dv[k]));
+         }
+@@ -1302,7 +1312,7 @@ dsv41_glp_attn(unsigned short* __restrict__ recv, long long gr, int world,
+ }
+ 
+ // Fused post-loop mHC fold + GLP v3 direction.(L-1) projection + optional row-0 capture + COLL=2 pre-collapse + final RMSNorm (0076).
+-// Bit-for-bit identical to mhc_cuda.cu (Mode.final) / Triton (_site + _finish_k) when alpha == 0 or dir == nullptr.
++// Bit-for-bit identical to mhc_cuda.cu (Mode.final) / Triton (_site + _finish_k) when the row's alpha == 0 or dir == nullptr.
+ // Grid: (rows, 1, 1), Block: (640, 1, 1) -> 640 * 8 = 5120 cols.
+ extern "C" __global__ void __launch_bounds__(640)
+ dsv41_glp_final(const unsigned short* __restrict__ x_in, long long xs,
+@@ -1313,7 +1323,8 @@ dsv41_glp_final(const unsigned short* __restrict__ x_in, long long xs,
+                 const float* __restrict__ pre,
+                 const void* __restrict__ nw, int nwbf16,
+                 unsigned short* __restrict__ out,
+-                const float* __restrict__ dir, float alpha,
++                const float* __restrict__ dir,
++                    const float* __restrict__ alpha, int alpha_per_row,
+                 float* __restrict__ capture_row0,
+                 float eps, int rows, int D) {
+     __shared__ float s_cv[5120];
+@@ -1324,6 +1335,9 @@ dsv41_glp_final(const unsigned short* __restrict__ x_in, long long xs,
+ 
+     const int r = blockIdx.x;
+     if (r >= rows) return;
++    // IP-567: this row's strength (alpha_per_row: one a row, else alpha[0]); 0 keeps the row bit-identical to the
++    // unsteered path (the projection branch below is skipped for the whole CTA, so its barriers stay uniform)
++    const float a = (dir != nullptr && alpha != nullptr) ? __ldg(alpha + (alpha_per_row ? r : 0)) : 0.0f;
+     const int tid = threadIdx.x;
+     const int warp = tid >> 5;
+     const int lane = tid & 31;
+@@ -1380,7 +1394,7 @@ dsv41_glp_final(const unsigned short* __restrict__ x_in, long long xs,
+             *reinterpret_cast<float4*>(cap + 4) = make_float4(mean[4], mean[5], mean[6], mean[7]);
+         }
+ 
+-        if (dir != nullptr && alpha != 0.0f) {
++        if (a != 0.0f) {
+             const float4 d0 = __ldg(reinterpret_cast<const float4*>(dir + col));
+             const float4 d1 = __ldg(reinterpret_cast<const float4*>(dir + col + 4));
+             dv[0] = d0.x; dv[1] = d0.y; dv[2] = d0.z; dv[3] = d0.w;
+@@ -1390,7 +1404,7 @@ dsv41_glp_final(const unsigned short* __restrict__ x_in, long long xs,
+         }
+     }
+ 
+-    if (dir != nullptr && alpha != 0.0f) {
++    if (a != 0.0f) {
+         for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+         if (lane == 0) s_warp[warp] = acc;
+         __syncthreads();
+@@ -1401,7 +1415,7 @@ dsv41_glp_final(const unsigned short* __restrict__ x_in, long long xs,
+         }
+         __syncthreads();
+         if (active) {
+-            const float coef = alpha * s_dot;
++            const float coef = a * s_dot;
+ #pragma unroll
+             for (int s = 0; s < 4; ++s) {
+ #pragma unroll
+diff --git a/zig/src/core/engine_request.zig b/zig/src/core/engine_request.zig
+index 2a130046..2485a282 100644
+--- a/zig/src/core/engine_request.zig
++++ b/zig/src/core/engine_request.zig
+@@ -69,6 +69,8 @@ pub const Request = struct {
+     decide: ?u32 = null,
+     /// The model as shipped: no learned neuron acts on its rows, no prompt state is kept or reused (a lesson's writer).
+     untaught: bool = false,
++    /// IP-567: GLP steering strength for this request (engines with GLP loaded); null: the engine's boot alpha.
++    glp_alpha: ?f32 = null,
+     /// Logprob rows for each reply token with this many best tokens (0..20), when ``Info.logprobs``; null: none.
+     logprobs: ?u8 = null,
+     /// Rows for each prompt token after the first, with ranks and this many best tokens, when ``Info.prompt_logprobs``.
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+index cbfba02f..50cd09c6 100644
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -33,7 +33,7 @@ pub const Rounds = struct {
+     pub const Wait = @import("wait_reason.zig").Wait;
+     pub const Verdict = union(enum) { admit, wait: Wait, skip: Wait, refuse };
+     pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true };
+-    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64 };
++    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64, glp_alpha: ?f32 = null }; // glp_alpha: IP-567
+ 
+     pub const VTable = struct {
+         /// An admission pass starts (a lane is free and requests wait).
+@@ -80,7 +80,7 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+         while (i < h.queued.items.len and free > 0 and !pressure.holds(h)) {
+             const job = h.queued.items[i];
+             var why: []const u8 = "";
+-            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted) }, &why);
++            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted), .glp_alpha = job.request.glp_alpha }, &why);
+             switch (v) {
+                 .admit => {
+                     if (h.admitted.append(h.gpa, job)) |_| {} else |_| break;
+diff --git a/zig/src/core/lane_stream.zig b/zig/src/core/lane_stream.zig
+index 5518b71a..19688e15 100644
+--- a/zig/src/core/lane_stream.zig
++++ b/zig/src/core/lane_stream.zig
+@@ -130,6 +130,7 @@ pub fn open(h: *LaneHost, job: *Job) bool {
+         .decode_spans = if (memory_active) &.{} else h.spans(r),
+         .decide = r.decide,
+         .untaught = r.untaught,
++        .glp_alpha = r.glp_alpha,
+         .images = r.images,
+         .audios = r.audios,
+         .key = if (memory_active) &.{} else r.cache_key,
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+index 2c8de5a6..d99ad76a 100644
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -147,6 +147,7 @@ pub const Spec = struct {
+     reuse: Reuse = .{},
+     decide: ?u32 = null, // the prompt row where living lessons decide whether they act on the reply
+     untaught: bool = false, // no learned neuron acts on its rows: the model as shipped (Request.untaught)
++    glp_alpha: ?f32 = null, // IP-567: GLP steering strength (Request.glp_alpha); null: the boot alpha
+     logprobs: ?u8 = null, // the target's log probabilities for each committed token, with this many best tokens
+     prompt_logprobs: ?u8 = null, // and for each prompt token after the first, with ranks (the prompt pass starts at 0)
+     grammar: ?*grammar.Constraint = null, // structured output: the reply stays in it (the creator frees it)
+@@ -202,6 +203,7 @@ pub const Stream = struct {
+     decode_spans: []const [2]u32 = &.{},
+     decide: ?u32 = null,
+     untaught: bool = false,
++    glp_alpha: ?f32 = null, // IP-567: Spec.glp_alpha, read by the backend at admission
+     pocket_usage: ?@import("pocket_usage.zig").Masks = null,
+     images: []const Image = &.{},
+     audios: []const Audio = &.{},
+@@ -298,6 +300,7 @@ pub const Stream = struct {
+             .fill_at = .init(if (spec.reuse.saved != null) spec.reuse.at else 0), // a kept prefix is filled from the start
+             .decide = spec.decide,
+             .untaught = spec.untaught,
++            .glp_alpha = spec.glp_alpha,
+             .logprobs = spec.logprobs,
+             .prompt_logprobs = spec.prompt_logprobs,
+             .grammar = spec.grammar,
+diff --git a/zig/src/families/deepseek_v41/batch.zig b/zig/src/families/deepseek_v41/batch.zig
+index b1cdff3d..743b48cc 100644
+--- a/zig/src/families/deepseek_v41/batch.zig
++++ b/zig/src/families/deepseek_v41/batch.zig
+@@ -241,7 +241,7 @@ pub const Batch = struct {
+         pt.mark(.program);
+         const r = f.runner;
+         b.lap(&tp, &b.stats.prep_ns);
+-        try b.tab.stage(r.stream, mix, ids, R, b.ss.n);
++        try b.tab.stage(r.stream, mix, ids, R, b.ss.n, if (f.glp) |st| @as([]const f32, &st.slot_alpha) else &.{});
+         pt.mark(.rowtab);
+         try b.stageEngram(mix, ids, R);
+         b.lap(&tp, &b.stats.stage_ns);
+diff --git a/zig/src/families/deepseek_v41/batch_graph.zig b/zig/src/families/deepseek_v41/batch_graph.zig
+index cb651801..ef2e478d 100644
+--- a/zig/src/families/deepseek_v41/batch_graph.zig
++++ b/zig/src/families/deepseek_v41/batch_graph.zig
+@@ -11,6 +11,7 @@ const fwd = @import("forward.zig");
+ const graphs = @import("graphs.zig");
+ const rowtab = @import("rowtab.zig");
+ const rowmode = @import("rowmode.zig");
++const glp = @import("glp.zig");
+ const batch = @import("batch.zig");
+ const Batch = batch.Batch;
+ const rowOptions = batch.rowOptions;
+@@ -73,6 +74,13 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+         return error.NotEngram;
+     }
+     if (std.mem.eql(u8, step, "kx_dense")) return b.exchange(r, c);
++    // IP-567: the row window's GLP steps take each row's strength from the table (its slot's, both ranks alike)
++    if (std.mem.startsWith(u8, step, "glp_")) if (f.glp) |st| {
++        const al: glp.Alpha = if (st.steering()) .{ .ptr = b.tab.dev.ptr + rowtab.alphaOffset(b.cap), .per_row = true } else .{};
++        if (std.mem.eql(u8, step, "glp_post_fold")) return st.gluePostFold(f, r, c, al);
++        if (std.mem.eql(u8, step, "glp_attn")) return st.glueAttn(f, r, c, al);
++        if (std.mem.eql(u8, step, "glp_final")) return st.glueFinal(f, r, c, al);
++    };
+     if (std.mem.eql(u8, step, "trace")) {
+         if (f.layer_hash == null) return error.TracedRows;
+         return @import("layer_hash_forward.zig").batch(f, r, c, b.hash_mix, b.hash_ids);
+@@ -137,13 +145,16 @@ pub const Table = struct {
+         for (&t.stages) |*st| st.close() catch unreachable;
+         t.dev.free();
+     }
+-    pub fn stage(t: *Table, stream: cuda.Stream, mix: []const rowtab.Seg, ids: []const u32, R: u32, nslots: u32) !void {
++    /// `slot_alpha`: each slot's GLP strength (glp.State.slot_alpha; empty: no GLP), into the table's alpha rows.
++    pub fn stage(t: *Table, stream: cuda.Stream, mix: []const rowtab.Seg, ids: []const u32, R: u32, nslots: u32, slot_alpha: []const f32) !void {
+         const st = &t.stages[t.half];
+         const bytes = try st.take(stream.d, rowtab.tableBytes(t.rmax));
+         @memset(bytes, 0);
+         const cols: []i64 = @alignCast(std.mem.bytesAsSlice(i64, bytes[0 .. 8 * rowtab.ncol * @as(usize, t.rmax)]));
+         const r32: []i32 = @alignCast(std.mem.bytesAsSlice(i32, bytes[rowtab.rslot32Offset(t.rmax)..][0 .. 4 * @as(usize, t.rmax)]));
+         try rowtab.plan(mix, ids, R, t.rmax, nslots, cols, r32);
++        const a32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, bytes[rowtab.alphaOffset(t.rmax)..][0 .. 4 * @as(usize, t.rmax)]));
++        try rowtab.alphas(r32, R, slot_alpha, a32);
+         try st.copyTo(t.dev, 0, stream);
+         t.half +%= 1;
+     }
+diff --git a/zig/src/families/deepseek_v41/draft/iface.zig b/zig/src/families/deepseek_v41/draft/iface.zig
+index af6c5bcf..2ccd2df5 100644
+--- a/zig/src/families/deepseek_v41/draft/iface.zig
++++ b/zig/src/families/deepseek_v41/draft/iface.zig
+@@ -67,6 +67,8 @@ pub const Target = struct {
+         warm: ?*const fn (ptr: *anyopaque, asks: []const Warm) void = null,
+         /// Before `prefill`: the slot's prompt images (their rows replace placeholder ids); borrowed until it returns.
+         images: ?*const fn (ptr: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void = null,
++        /// Before `prefill` (IP-567): the request's GLP steering strength for the slot; null: the boot alpha.
++        glp_alpha: ?*const fn (ptr: *anyopaque, slot: u32, alpha: ?f32) anyerror!void = null,
+         /// Before prompt completion: the first token's allowed bits; empty means no grammar.
+         first_mask: ?*const fn (ptr: *anyopaque, slot: u32, bits: []const u32) void = null,
+         /// After `prefill`: the prompt rows the slot took from kept state (its first row computed is this one).
+@@ -91,6 +93,11 @@ pub const Target = struct {
+         return (t.vtable.images orelse return error.NoImages)(t.ptr, slot, images);
+     }
+ 
++    /// The slot's GLP steering strength for its next request (IP-567); a target without GLP ignores it.
++    pub fn setGlpAlpha(t: Target, slot: u32, alpha: ?f32) !void {
++        if (t.vtable.glp_alpha) |f| return f(t.ptr, slot, alpha);
++    }
++
+     /// The prompt rows the slot's last `prefill` took from kept state (0: none, or a target that keeps none).
+     pub fn resumedRows(t: Target, slot: u32) u64 {
+         return if (t.vtable.resumed) |f| f(t.ptr, slot) else 0;
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index 822bc624..04471016 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -199,6 +199,7 @@ pub const Lanes = struct {
+         x.policy.depth.reset(slot);
+         const ids = s.prompt();
+         x.target.admit(slot, s.max_new);
++        try x.target.setGlpAlpha(slot, s.glp_alpha); // IP-567: before the prompt (its tag and its launches)
+         if (s.images.len > 0) try x.target.setImages(slot, s.images);
+         try x.target.firstMask(slot, try first_mask.take(x, st, s));
+         st.first = if (s.logprobs) |k| try x.target.scoredPrompt(slot, ids, s.sampling, ids.len, k, &st.first_row, false) else try x.target.prefill(slot, ids, s.sampling, ids.len);
+@@ -236,6 +237,7 @@ pub const Lanes = struct {
+         x.pass.reset(slot);
+         x.policy.depth.reset(slot);
+         x.target.admit(slot, s.max_new);
++        try x.target.setGlpAlpha(slot, s.glp_alpha); // IP-567: before the prompt (its tag and its launches)
+         if (s.images.len > 0) try x.target.setImages(slot, s.images);
+         const b = try x.target.begin(slot, s.prompt());
+         try x.streams.put(x.gpa, s, st);
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index dba35def..fe42e479 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -496,6 +496,7 @@ pub const Forward = struct {
+     };
+ 
+     pub const op_calib_mark = fwd_follow.op_calib_mark;
++    pub const op_glp_alpha = fwd_follow.op_glp_alpha;
+     pub const op_calib_gather = fwd_follow.op_calib_gather;
+     pub const calibMark = fwd_follow.calibMark;
+     pub const calibGather = fwd_follow.calibGather;
+diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
+index 3f75be5e..bc873d67 100644
+--- a/zig/src/families/deepseek_v41/forward_follow.zig
++++ b/zig/src/families/deepseek_v41/forward_follow.zig
+@@ -86,6 +86,8 @@ pub const op_grammar: i64 = 28;
+ 
+ /// 64: [op] every rank syncs its device and reads its clock; 65: [op, n] samples all-gathered (ops 64-67: calib)
+ pub const op_calib_mark: i64 = 64;
++/// 70 (IP-567): [op, slot, f32 bits] the slot's GLP strength for its next request (before its prompt), every rank
++pub const op_glp_alpha: i64 = 70;
+ pub const op_calib_gather: i64 = 65;
+ 
+ /// A timed run's start or end on every rank: the leader sends the mark, then this rank syncs and reads its clock.
+@@ -355,6 +357,12 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
+             const x = f.grammar orelse return error.BadPlan;
+             try x.follow(x.ptr, msg);
+         },
++        op_glp_alpha => {
++            if (msg.len != 3 or msg[1] < 0 or msg[2] < 0 or msg[2] > std.math.maxInt(u32)) return error.BadPlan;
++            const st = f.glp orelse return error.BadPlan;
++            const bits: u32 = @intCast(msg[2]);
++            _ = try st.setSlot(@intCast(msg[1]), @as(f32, @bitCast(bits)));
++        },
+         else => {
+             const x = f.ext orelse return error.BadPlan;
+             try x.run(x.ptr, msg);
+diff --git a/zig/src/families/deepseek_v41/forward_glue.zig b/zig/src/families/deepseek_v41/forward_glue.zig
+index 01465694..5d716f4e 100644
+--- a/zig/src/families/deepseek_v41/forward_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_glue.zig
+@@ -67,14 +67,15 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+     if (std.mem.eql(u8, step, "trace")) {
+         return @import("layer_hash_forward.zig").trace(f, r, c, f.hash_phase);
+     }
++    // IP-567: one-slot and prefill paths; the strength's address comes from glp.State.forwardAlpha (null here)
+     if (std.mem.eql(u8, step, "glp_post_fold")) {
+-        return (f.glp orelse return error.GlueNotBuilt).gluePostFold(f, r, c);
++        return (f.glp orelse return error.GlueNotBuilt).gluePostFold(f, r, c, null);
+     }
+     if (std.mem.eql(u8, step, "glp_attn")) {
+-        return (f.glp orelse return error.GlueNotBuilt).glueAttn(f, r, c);
++        return (f.glp orelse return error.GlueNotBuilt).glueAttn(f, r, c, null);
+     }
+     if (std.mem.eql(u8, step, "glp_final")) {
+-        return (f.glp orelse return error.GlueNotBuilt).glueFinal(f, r, c);
++        return (f.glp orelse return error.GlueNotBuilt).glueFinal(f, r, c, null);
+     }
+     if (std.mem.startsWith(u8, step, "kx_")) return (f.kv orelse return error.GlueNotBuilt).glue(r, c, step);
+     const s = r.stream.handle;
+diff --git a/zig/src/families/deepseek_v41/forward_graph.zig b/zig/src/families/deepseek_v41/forward_graph.zig
+index 1417b786..c1fd25f4 100644
+--- a/zig/src/families/deepseek_v41/forward_graph.zig
++++ b/zig/src/families/deepseek_v41/forward_graph.zig
+@@ -69,7 +69,9 @@ pub fn graphedWindow(f: *Forward, ids: []const u32) !bool {
+         defer ts.stop();
+         f.gated = try f.armEngram(&.{.{ .ids = ids, .tail = f.slot.tail[0..f.slot.tail_len] }}, n);
+         if (!f.gated) f.issueEngram(ids, f.slot.tail[0..f.slot.tail_len]);
+-        try g.statics.stage(r.stream, ids, f.slot.pos);
++        // IP-567: the active slot's GLP alpha beside the start (the graph's GLP launches read it there)
++        const glp_alpha: f32 = if (f.glp) |st| st.slotAlpha(if (f.kv) |k| k.slot.id else 0) else 0;
++        try g.statics.stage(r.stream, ids, f.slot.pos, glp_alpha);
+         if (f.engram) |h| if (!f.gated) for (g.stages.items) |*st| {
+             try f.fillEngramRows(h, st.layer, try st.begin(n));
+             try st.commit(r.stream, n);
+diff --git a/zig/src/families/deepseek_v41/glp.zig b/zig/src/families/deepseek_v41/glp.zig
+index 7820aee7..d2a71828 100644
+--- a/zig/src/families/deepseek_v41/glp.zig
++++ b/zig/src/families/deepseek_v41/glp.zig
+@@ -6,6 +6,7 @@ const cuda = @import("cuda");
+ const calls = @import("block_calls.zig");
+ const run = @import("run.zig");
+ const Forward = @import("forward.zig").Forward;
++const ft = @import("forward_types.zig");
+ const Allocator = std.mem.Allocator;
+ 
+ pub const hook_name = "hc_fold_pre_engram";
+@@ -37,6 +38,8 @@ pub const Error = error{
+     GlpLayerListMismatch,
+     GlpDuplicateLayer,
+     GlpTooManyLayers,
++    GlpSlotRange,
++    GlpRunRows,
+     BadGlue,
+     NoGlpKernel,
+ };
+@@ -363,25 +366,120 @@ pub fn parseBytes(gpa: Allocator, raw: []const u8, layers: u32, width: u32) (Err
+     };
+ }
+ 
++/// IP-567: the slots a per-request strength is kept for (the kit's PARALLEL is 1 to 16; GpuTarget's arrays too).
++pub const max_slots = 16;
++
++/// IP-567: where a GLP launch reads its strength: f32 on the device, one a row (`per_row`) or one for every row;
++/// ptr 0: no steering (no GLP file loaded).
++pub const Alpha = struct { ptr: u64 = 0, per_row: bool = false };
++
++fn bitsOf(x: f32) u32 {
++    return @bitCast(x);
++}
++
+ pub const State = struct {
+     gpa: Allocator,
+     io: std.Io,
+     layers: u32,
+     width: u32,
++    /// the boot alpha (TF_DSV41_GLP_ALPHA, else the file's default): a request that names none gets it
+     alpha: f32 = 0.0,
+     present: [64]bool = @splat(false),
+     dirs_dev: ?cuda.DeviceBuffer = null,
+     capture_dir: ?[]u8 = null,
+     capture_dev: ?cuda.DeviceBuffer = null,
+     capture_seq: u64 = 0,
++    /// IP-567: each slot's strength for its request (the request's glp_alpha, else `alpha`), set at admission on
++    /// every rank (rank 0 by the target, the others by op_glp_alpha); the row table and the statics read it
++    slot_alpha: [max_slots]f32 = @splat(0.0),
++    /// IP-567: the eager paths' device strengths: one a slot (a one-slot prefill or window reads its own)
++    slots_dev: ?cuda.DeviceBuffer = null,
++    /// what `slots_dev` holds (NaN: not written yet)
++    slots_host: [max_slots]f32 = @splat(std.math.nan(f32)),
++    /// IP-567: a multi-segment prefill run's strength a row (grown to the run), and what it holds
++    rows_dev: ?cuda.DeviceBuffer = null,
++    rows_host: std.ArrayList(f32) = .empty,
++    rows_want: std.ArrayList(f32) = .empty,
+ 
+     pub fn close(s: *State) void {
+         if (s.dirs_dev) |*b| b.free();
++        if (s.slots_dev) |*b| b.free();
++        if (s.rows_dev) |*b| b.free();
++        s.rows_host.deinit(s.gpa);
++        s.rows_want.deinit(s.gpa);
+         if (s.capture_dev) |*b| b.free();
+         if (s.capture_dir) |d| s.gpa.free(d);
+         s.gpa.destroy(s);
+     }
+ 
++    /// A GLP file is loaded (capture alone steers nothing).
++    pub fn steering(s: *const State) bool {
++        return s.dirs_dev != null;
++    }
++
++    /// IP-567: slot's strength for its next request (null: the boot alpha); the value kept.
++    pub fn setSlot(s: *State, slot: u32, alpha: ?f32) !f32 {
++        if (slot >= max_slots) return error.GlpSlotRange;
++        const a = alpha orelse s.alpha;
++        if (!std.math.isFinite(a)) return error.GlpBadAlpha;
++        s.slot_alpha[slot] = a;
++        return a;
++    }
++
++    pub fn slotAlpha(s: *const State, slot: u32) f32 {
++        return if (slot < max_slots) s.slot_alpha[slot] else s.alpha;
++    }
++
++    /// The slot's strength differs from the boot alpha (its session entries go under their own tag).
++    pub fn slotOwnAlpha(s: *const State, slot: u32) ?f32 {
++        const a = s.slotAlpha(slot);
++        return if (s.steering() and bitsOf(a) != bitsOf(s.alpha)) a else null;
++    }
++
++    /// IP-567: an eager launch's strength for `slot` (one value): the slot's word in `slots_dev`, written on the
++    /// runner's stream when it changed. A slot's word changes only at its admission, so no launch in flight reads it.
++    pub fn slotDev(s: *State, f: *Forward, slot: u32) !Alpha {
++        if (!s.steering()) return .{};
++        if (slot >= max_slots) return error.GlpSlotRange;
++        if (s.slots_dev == null) s.slots_dev = try cuda.DeviceBuffer.alloc(f.runner.d, 4 * max_slots);
++        const b = s.slots_dev.?;
++        const want = s.slot_alpha[slot];
++        if (bitsOf(s.slots_host[slot]) != bitsOf(want)) {
++            try f.upload(b.ptr + 4 * @as(u64, slot), std.mem.asBytes(&want));
++            s.slots_host[slot] = want;
++        }
++        return .{ .ptr = b.ptr + 4 * @as(u64, slot) };
++    }
++
++    /// IP-567: a multi-segment run's strengths, one a row (each segment's slot's); `rows` the launch's rows.
++    pub fn runRows(s: *State, f: *Forward, m: *const ft.Multi, rows: usize) !Alpha {
++        if (!s.steering()) return .{};
++        if (m.segs.len == 0) return error.GlpRunRows;
++        if (rows != m.ids.len) {
++            // a launch over part of the run: one strength only when every segment shares it
++            const a0 = s.slotAlpha(m.segs[0].slot);
++            for (m.segs) |sg| if (bitsOf(s.slotAlpha(sg.slot)) != bitsOf(a0)) return error.GlpRunRows;
++            return s.slotDev(f, m.segs[0].slot);
++        }
++        try runFill(s.gpa, &s.rows_want, m, s.slot_alpha[0..], rows);
++        if (s.rows_dev != null and std.mem.eql(f32, s.rows_want.items, s.rows_host.items)) return .{ .ptr = s.rows_dev.?.ptr, .per_row = true };
++        // an earlier run's launches may still read the buffer: they finish before it is written
++        try f.runner.d.synchronize();
++        const ptr = try @import("grow_device.zig").grow(&s.rows_dev, f.runner.d, 4 * rows);
++        try f.upload(ptr, std.mem.sliceAsBytes(s.rows_want.items));
++        std.mem.swap(std.ArrayList(f32), &s.rows_host, &s.rows_want);
++        return .{ .ptr = ptr, .per_row = true };
++    }
++
++    /// IP-567: the strength of a one-slot or prefill launch over `rows` rows: the graphed window's statics word,
++    /// a multi-segment run's rows, else the current slot's word (f.kv's slot).
++    pub fn forwardAlpha(s: *State, f: *Forward, rows: usize) !Alpha {
++        if (!s.steering()) return .{};
++        if (f.activeGraph()) |g| return .{ .ptr = g.statics.alphaDev() };
++        if (f.multi) |m| return s.runRows(f, m, rows);
++        return s.slotDev(f, if (f.kv) |k| k.slot.id else 0);
++    }
++
+     pub fn dirPtr(s: *const State, idx: u32) u64 {
+         if (idx >= s.layers or !s.present[idx]) return 0;
+         const b = s.dirs_dev orelse return 0;
+@@ -431,9 +529,8 @@ pub const State = struct {
+         try idx_file.writePositionalAll(s.io, meta_line, st.size);
+     }
+ 
+-    /// glue.glp_post_fold: [streams, recv_moe, post, comb, tap, L].
+-    pub fn gluePostFold(s: *const State, f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
+-        _ = f;
++    /// glue.glp_post_fold: [streams, recv_moe, post, comb, tap, L]; `given`: the row window's strengths (batch_graph).
++    pub fn gluePostFold(s: *State, f: *Forward, r: *run.Runner, c: *const calls.Call, given: ?Alpha) !void {
+         if (c.args.len != 6) return error.BadGlue;
+         const x = c.args[0].arg.t;
+         const g = c.args[1].arg.t;
+@@ -447,7 +544,9 @@ pub const State = struct {
+         const D: usize = @intCast(g.shape[2]);
+         if (@as(usize, @intCast(g.shape[1])) != rows or @as(usize, @intCast(x.shape[1])) != 4 * D) return error.BadGlue;
+         const fold_idx: u32 = L - 1;
+-        const dir_ptr: u64 = if (s.alpha != 0.0) s.dirPtr(fold_idx) else 0;
++        // IP-567: the launch never depends on a request's strength (graphs replay it for every slot)
++        const dir_ptr: u64 = s.dirPtr(fold_idx);
++        const al: Alpha = if (dir_ptr == 0) .{} else given orelse try s.forwardAlpha(f, rows);
+         const cap_ptr: u64 = s.capturePtr(fold_idx);
+         const tap_ptr: u64 = try r.tensorAddr(tap);
+         const tap_stride: usize = if (tap_ptr != 0 and tap.stride.len >= 1) @intCast(tap.stride[0]) else 0;
+@@ -462,7 +561,8 @@ pub const State = struct {
+             try r.tensorAddr(post),
+             try r.tensorAddr(comb),
+             dir_ptr,
+-            if (dir_ptr != 0) s.alpha else 0.0,
++            al.ptr,
++            al.per_row,
+             tap_ptr,
+             tap_stride,
+             cap_ptr,
+@@ -471,33 +571,34 @@ pub const State = struct {
+         );
+     }
+ 
+-    /// glue.glp_attn: [recv_attn, L].
+-    pub fn glueAttn(s: *const State, f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
+-        _ = f;
++    /// glue.glp_attn: [recv_attn, L]; `given`: the row window's strengths (batch_graph).
++    pub fn glueAttn(s: *State, f: *Forward, r: *run.Runner, c: *const calls.Call, given: ?Alpha) !void {
+         if (c.args.len != 2) return error.BadGlue;
+         const recv = c.args[0].arg.t;
+         const L: u32 = @intCast(c.args[1].arg.i);
+         if (recv.shape.len != 3) return error.BadGlue;
+-        const dir_ptr: u64 = if (s.alpha != 0.0) s.dirPtr(L) else 0;
+-        // Zero alpha or unsteered layer (e.g. L=0): exact zero-launch no-op; hc_ffn sums recv[0..world-1] untouched.
++        const dir_ptr: u64 = s.dirPtr(L);
++        // Unsteered layer (e.g. L=0): no launch; hc_ffn sums recv[0..world-1] untouched. A row whose strength is 0
++        // leaves its parts untouched too (the kernel's early return), so a launch's bits never depend on others.
+         if (dir_ptr == 0) return;
+         const world: usize = @intCast(recv.shape[0]);
+         const rows: usize = @intCast(recv.shape[1]);
+         const D: usize = @intCast(recv.shape[2]);
++        const al: Alpha = given orelse try s.forwardAlpha(f, rows);
+         return r.kernels.others(r.stream).glpAttn(
+             try r.tensorAddr(recv),
+             @intCast(recv.stride[0]),
+             world,
+             dir_ptr,
+-            s.alpha,
++            al.ptr,
++            al.per_row,
+             rows,
+             D,
+         );
+     }
+ 
+-    /// glue.glp_final: [streams, recv_moe, post, comb, pre, norm, w_out, eps, layers].
+-    pub fn glueFinal(s: *const State, f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
+-        _ = f;
++    /// glue.glp_final: [streams, recv_moe, post, comb, pre, norm, w_out, eps, layers]; `given`: as gluePostFold's.
++    pub fn glueFinal(s: *State, f: *Forward, r: *run.Runner, c: *const calls.Call, given: ?Alpha) !void {
+         if (c.args.len != 9) return error.BadGlue;
+         const x = c.args[0].arg.t;
+         const g = c.args[1].arg.t;
+@@ -514,7 +615,8 @@ pub const State = struct {
+         const D: usize = @intCast(g.shape[2]);
+         if (@as(usize, @intCast(g.shape[1])) != rows or @as(usize, @intCast(x.shape[1])) != 4 * D) return error.BadGlue;
+         const fold_idx: u32 = L - 1;
+-        const dir_ptr: u64 = if (s.alpha != 0.0) s.dirPtr(fold_idx) else 0;
++        const dir_ptr: u64 = s.dirPtr(fold_idx);
++        const al: Alpha = if (dir_ptr == 0) .{} else given orelse try s.forwardAlpha(f, rows);
+         const cap_ptr: u64 = s.capturePtr(fold_idx);
+         const x_ptr = try r.tensorAddr(x);
+         return r.kernels.others(r.stream).glpFinal(
+@@ -531,7 +633,8 @@ pub const State = struct {
+             nw.dt == .bf16,
+             try r.tensorAddr(w_out),
+             dir_ptr,
+-            if (dir_ptr != 0) s.alpha else 0.0,
++            al.ptr,
++            al.per_row,
+             cap_ptr,
+             eps,
+             rows,
+@@ -570,6 +673,7 @@ pub fn attach(f: *Forward, io: std.Io, glp_raw: ?[]const u8, alpha_raw: ?[]const
+             }
+         }
+         st.alpha = alpha;
++        st.slot_alpha = @splat(alpha); // IP-567: every slot starts at the boot alpha
+         st.present = loaded.present;
+         const dev = try cuda.DeviceBuffer.alloc(f.runner.d, loaded.table.len * 4);
+         st.dirs_dev = dev;
+@@ -753,3 +857,61 @@ test "glp: accepts valid rank-1 v3 GGUF (including direction.39), checks unit no
+     defer a.free(r2);
+     try std.testing.expectError(error.GlpUnsupportedRank, parseBytes(a, r2, 40, 16));
+ }
++
++/// IP-567: a multi-segment run's strength a row into `out` (`rows` rows): segment j's rows [row0[j], + its ids) get
++/// its slot's strength.
++pub fn runFill(gpa: Allocator, out: *std.ArrayList(f32), m: *const ft.Multi, slot_alpha: []const f32, rows: usize) !void {
++    try out.resize(gpa, rows);
++    @memset(out.items, 0);
++    for (m.segs, m.row0) |sg, r0| {
++        if (sg.slot >= slot_alpha.len or r0 + sg.ids.len > rows) return error.GlpRunRows;
++        @memset(out.items[r0..][0..sg.ids.len], slot_alpha[sg.slot]);
++    }
++}
++
++/// IP-567: the session tag of a slot whose strength is its own (not the boot alpha): `base` with the strength's
++/// 31 bits folded into bits above the prefill fields (bits 4 and 8 stay as `base` has them), never `base` itself.
++pub fn sessionTag(base: u32, own: ?f32) u32 {
++    const a = own orelse return base;
++    const bits = alphaBits31(a);
++    var h = std.hash.Wyhash.init(0x67a1);
++    h.update(std.mem.asBytes(&bits));
++    var mixed: u32 = @truncate(h.final());
++    mixed &= ~@as(u32, 0x1ff); // bits 0..8 (the prefill fields, bits 4 and 8 among them) stay base's
++    if (mixed == 0) mixed = 1 << 9;
++    return base ^ mixed;
++}
++
++test "glp: IP-567 slot strengths, run rows and session tags" {
++    const a = std.testing.allocator;
++    var st: State = .{ .gpa = a, .io = undefined, .layers = 40, .width = 16, .alpha = 1.0 };
++    st.slot_alpha = @splat(st.alpha);
++    defer {
++        st.rows_host.deinit(a);
++        st.rows_want.deinit(a);
++    }
++    try std.testing.expectEqual(@as(f32, 2.5), try st.setSlot(3, 2.5));
++    try std.testing.expectEqual(@as(f32, 1.0), try st.setSlot(4, null));
++    try std.testing.expectError(error.GlpSlotRange, st.setSlot(max_slots, 1.0));
++    // no file loaded: no slot has its own strength
++    try std.testing.expect(st.slotOwnAlpha(3) == null);
++    // a mixed-strength run: rows take their segment's slot's strength, a strength-0 slot's rows are 0
++    _ = try st.setSlot(5, 0.0);
++    const ids_a = [_]u32{ 1, 2, 3 };
++    const ids_b = [_]u32{ 4, 5 };
++    const segs = [_]ft.MultiSeg{ .{ .slot = 3, .start = 0, .ids = &ids_a }, .{ .slot = 5, .start = 7, .ids = &ids_b } };
++    const row0 = [_]usize{ 0, 3 };
++    const m: ft.Multi = .{ .segs = &segs, .row0 = &row0, .tails = &.{}, .ids = &.{ 1, 2, 3, 4, 5 } };
++    var out: std.ArrayList(f32) = .empty;
++    defer out.deinit(a);
++    try runFill(a, &out, &m, &st.slot_alpha, 5);
++    try std.testing.expectEqualSlices(f32, &.{ 2.5, 2.5, 2.5, 0.0, 0.0 }, out.items);
++    // tags: the boot strength keeps the tag; another strength moves it, keeping bits 4 and 8 and the low field
++    const base: u32 = (1 << 8) | (1 << 4);
++    try std.testing.expectEqual(base, sessionTag(base, null));
++    const t1 = sessionTag(base, 2.5);
++    const t0 = sessionTag(base, 0.0);
++    try std.testing.expect(t1 != base and t0 != base and t1 != t0);
++    try std.testing.expectEqual(base & 0x1ff, t1 & 0x1ff);
++    try std.testing.expectEqual(sessionTag(1 << 8, 2.5) & 0x1ff, @as(u32, 1 << 8) & 0x1ff);
++}
+diff --git a/zig/src/families/deepseek_v41/graphs.zig b/zig/src/families/deepseek_v41/graphs.zig
+index 541c3e0d..59beddc5 100644
+--- a/zig/src/families/deepseek_v41/graphs.zig
++++ b/zig/src/families/deepseek_v41/graphs.zig
+@@ -295,7 +295,8 @@ pub const Agreement = struct {
+     }
+ };
+ 
+-/// A graphed window's inputs (ids int64 [rows_max], start int32), copied from two alternating pinned staging halves.
++/// A graphed window's inputs (ids int64 [rows_max], start int32, then the slot's GLP alpha f32: IP-567), copied from
++/// two alternating pinned staging halves.
+ pub const Statics = struct {
+     pub const ids_off = 0;
+     rows_max: u32,
+@@ -325,13 +326,18 @@ pub const Statics = struct {
+     pub fn startDev(s: *const Statics) u64 {
+         return s.dev.ptr + startOff(s.rows_max);
+     }
+-    pub fn stage(s: *Statics, stream: cuda.Stream, ids: []const u32, start: u64) !void {
++    /// IP-567: the window's slot's GLP alpha (one f32 after the start), the graphed GLP launches' fixed address.
++    pub fn alphaDev(s: *const Statics) u64 {
++        return s.dev.ptr + startOff(s.rows_max) + 4;
++    }
++    pub fn stage(s: *Statics, stream: cuda.Stream, ids: []const u32, start: u64, alpha: f32) !void {
+         if (ids.len > s.rows_max or start > std.math.maxInt(i32)) return error.TooManyRows;
+         const st = &s.stages[s.half];
+         const b = try st.take(stream.d, bytes(s.rows_max));
+         @memset(b, 0);
+         for (ids, 0..) |id, i| std.mem.writeInt(i64, b[8 * i ..][0..8], id, .little);
+         std.mem.writeInt(i32, b[startOff(s.rows_max)..][0..4], @intCast(start), .little);
++        std.mem.writeInt(u32, b[startOff(s.rows_max) + 4 ..][0..4], @bitCast(alpha), .little);
+         try st.copyTo(s.dev, 0, stream);
+         s.half +%= 1;
+     }
+diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+index 929cbac2..51e177db 100644
+--- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+@@ -245,7 +245,7 @@ pub fn imageMerge(o: Ops, pi: u64, pt: u64, map: u64, n: usize, D: usize, out: u
+ }
+ 
+ /// Fused mHC post-only + GLP v3 fold projection + optional DSpark tap + optional row-0 capture (0076).
+-pub fn glpPostFold(o: Ops, x_in: u64, xs: usize, x_out: u64, g: u64, gr: usize, world: usize, post: u64, comb: u64, dir: u64, alpha: f32, tap: u64, ts: usize, capture_row0: u64, rows: usize, D: usize) !void {
++pub fn glpPostFold(o: Ops, x_in: u64, xs: usize, x_out: u64, g: u64, gr: usize, world: usize, post: u64, comb: u64, dir: u64, alpha: u64, alpha_per_row: bool, tap: u64, ts: usize, capture_row0: u64, rows: usize, D: usize) !void {
+     const f = o.f.glp_post_fold orelse return error.NoGlpKernel;
+     if (rows == 0) return;
+     if (world == 0 or (D & 7) != 0 or D > 5120) return error.Shape;
+@@ -259,7 +259,8 @@ pub fn glpPostFold(o: Ops, x_in: u64, xs: usize, x_out: u64, g: u64, gr: usize,
+     a.add(post);
+     a.add(comb);
+     a.add(dir);
+-    a.add(alpha);
++    a.add(alpha); // IP-567: device f32 (one a row with alpha_per_row, else one); 0 / null: no steering
++    a.add(@as(c_int, @intFromBool(alpha_per_row)));
+     a.add(tap);
+     a.add(@as(i64, @intCast(ts)));
+     a.add(capture_row0);
+@@ -269,7 +270,7 @@ pub fn glpPostFold(o: Ops, x_in: u64, xs: usize, x_out: u64, g: u64, gr: usize,
+ }
+ 
+ /// GLP v3 companion o_proj writer projection after TP allGather (0076).
+-pub fn glpAttn(o: Ops, recv: u64, gr: usize, world: usize, dir: u64, alpha: f32, rows: usize, D: usize) !void {
++pub fn glpAttn(o: Ops, recv: u64, gr: usize, world: usize, dir: u64, alpha: u64, alpha_per_row: bool, rows: usize, D: usize) !void {
+     const f = o.f.glp_attn orelse return error.NoGlpKernel;
+     if (rows == 0) return;
+     if (world == 0 or (D & 7) != 0 or D > 5120) return error.Shape;
+@@ -278,14 +279,15 @@ pub fn glpAttn(o: Ops, recv: u64, gr: usize, world: usize, dir: u64, alpha: f32,
+     a.add(@as(i64, @intCast(gr)));
+     a.add(@as(c_int, @intCast(world)));
+     a.add(dir);
+-    a.add(alpha);
++    a.add(alpha); // IP-567: device f32 (one a row with alpha_per_row, else one); 0 / null: no steering
++    a.add(@as(c_int, @intFromBool(alpha_per_row)));
+     a.add(@as(c_int, @intCast(rows)));
+     a.add(@as(c_int, @intCast(D)));
+     try o.go(f, .{ rows, 1, 1 }, 640, 0, null, &a);
+ }
+ 
+ /// Fused post-loop mHC fold + GLP v3 direction.(L-1) projection + COLL=2 collapse + final RMSNorm (0076).
+-pub fn glpFinal(o: Ops, x_in: u64, xs: usize, x_out: u64, g: u64, gr: usize, world: usize, post: u64, comb: u64, pre: u64, nw: u64, nwbf16: bool, out: u64, dir: u64, alpha: f32, capture_row0: u64, eps: f32, rows: usize, D: usize) !void {
++pub fn glpFinal(o: Ops, x_in: u64, xs: usize, x_out: u64, g: u64, gr: usize, world: usize, post: u64, comb: u64, pre: u64, nw: u64, nwbf16: bool, out: u64, dir: u64, alpha: u64, alpha_per_row: bool, capture_row0: u64, eps: f32, rows: usize, D: usize) !void {
+     const f = o.f.glp_final orelse return error.NoGlpKernel;
+     if (rows == 0) return;
+     if (world == 0 or (D % 128) != 0 or D > 5120) return error.Shape;
+@@ -303,7 +305,8 @@ pub fn glpFinal(o: Ops, x_in: u64, xs: usize, x_out: u64, g: u64, gr: usize, wor
+     a.add(@as(c_int, @intFromBool(nwbf16)));
+     a.add(out);
+     a.add(dir);
+-    a.add(alpha);
++    a.add(alpha); // IP-567: device f32 (one a row with alpha_per_row, else one); 0 / null: no steering
++    a.add(@as(c_int, @intFromBool(alpha_per_row)));
+     a.add(capture_row0);
+     a.add(eps);
+     a.add(@as(c_int, @intCast(rows)));
+diff --git a/zig/src/families/deepseek_v41/phases_timed.zig b/zig/src/families/deepseek_v41/phases_timed.zig
+index ac1f9a0d..a61875e7 100644
+--- a/zig/src/families/deepseek_v41/phases_timed.zig
++++ b/zig/src/families/deepseek_v41/phases_timed.zig
+@@ -17,7 +17,11 @@ pub const TimedTarget = struct {
+         return .{ .ptr = t, .vtable = if (t.inner.vtable.scored_prompt != null) &scored_vtable else &vtable };
+     }
+ 
+-    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .images = images, .resumed = resumed, .first_mask = firstMask };
++    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .images = images, .resumed = resumed, .first_mask = firstMask, .glp_alpha = glpAlpha };
++
++    fn glpAlpha(p: *anyopaque, slot: u32, alpha: ?f32) anyerror!void {
++        return self(p).inner.setGlpAlpha(slot, alpha);
++    }
+ 
+     fn images(p: *anyopaque, slot: u32, list: []const lanes.stream.Image) anyerror!void {
+         return self(p).inner.setImages(slot, list);
+diff --git a/zig/src/families/deepseek_v41/rowtab.zig b/zig/src/families/deepseek_v41/rowtab.zig
+index 8d37b417..58106962 100644
+--- a/zig/src/families/deepseek_v41/rowtab.zig
++++ b/zig/src/families/deepseek_v41/rowtab.zig
+@@ -103,9 +103,28 @@ pub fn plan(mix: []const Seg, ids: []const u32, R: u32, rmax: u32, slots: u32, o
+     for (rslot32[0..R], rs_c[0..R]) |*d, v| d.* = @intCast(v);
+ }
+ 
+-/// Bytes of the device table: the int64 columns, then the int32 rslot copy.
++/// Bytes of the device table: the int64 columns, the int32 rslot copy, then the f32 GLP alpha a row (IP-567).
+ pub fn tableBytes(rmax: u32) usize {
+-    return 8 * ncol * @as(usize, rmax) + 4 * @as(usize, rmax);
++    return 8 * ncol * @as(usize, rmax) + 4 * @as(usize, rmax) + 4 * @as(usize, rmax);
++}
++
++/// Byte offset of the f32 GLP alpha a row (IP-567), after the int32 rslot copy.
++pub fn alphaOffset(rmax: u32) usize {
++    return rslot32Offset(rmax) + 4 * @as(usize, rmax);
++}
++
++/// IP-567: each of the R rows' GLP strength, its slot's (`rslot32` from `plan`; padding rows carry the last real
++/// row's slot, so its alpha too). An empty `slot_alpha` (no GLP file): zeros.
++pub fn alphas(rslot32: []const i32, R: u32, slot_alpha: []const f32, out: []f32) Error!void {
++    std.debug.assert(out.len >= R and rslot32.len >= R);
++    for (out[0..R], rslot32[0..R]) |*d, s| {
++        if (slot_alpha.len == 0) {
++            d.* = 0;
++            continue;
++        }
++        if (s < 0 or @as(usize, @intCast(s)) >= slot_alpha.len) return error.SlotRange;
++        d.* = slot_alpha[@intCast(s)];
++    }
+ }
+ 
+ /// Byte offset of column `c` (int64 [rmax]) in the table.
+@@ -205,4 +224,21 @@ test "rowtab: the device table's layout" {
+     try testing.expectEqual(@as(usize, 8 * 6 * 64 + 4 * 64), tableBytes(64));
+     try testing.expectEqual(@as(usize, 512), colOffset(.pos, 64));
+     try testing.expectEqual(@as(usize, 3072), rslot32Offset(64));
++    try testing.expectEqual(@as(usize, 3072 + 256), alphaOffset(64));
++    try testing.expectEqual(@as(usize, 3072 + 512), tableBytes(64));
++}
++
++test "rowtab: IP-567 GLP alpha a row follows its slot, padding takes the last real row's" {
++    const mix = [_]Seg{ .{ .slot = 2, .start = 10, .rows = 2 }, .{ .slot = 0, .start = 4, .rows = 1 } };
++    const ids = [_]u32{ 7, 8, 9 };
++    var t: [ncol * 8]i64 = undefined;
++    var r32: [8]i32 = undefined;
++    try plan(&mix, &ids, 4, 8, 3, &t, &r32);
++    var out: [8]f32 = undefined;
++    // slot 0 at strength 0 (unsteered rows), slot 2 at 2.5
++    try alphas(&r32, 4, &.{ 0.0, 1.0, 2.5 }, &out);
++    try testing.expectEqualSlices(f32, &.{ 2.5, 2.5, 0.0, 0.0 }, out[0..4]);
++    try alphas(&r32, 4, &.{}, &out);
++    try testing.expectEqualSlices(f32, &.{ 0, 0, 0, 0 }, out[0..4]);
++    try testing.expectError(error.SlotRange, alphas(&r32, 4, &.{1.0}, &out));
+ }
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+index a4bea8f8..e8fddef9 100644
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -148,7 +148,7 @@ pub const SchedHost = struct {
+         const h = self(ctx);
+         std.debug.assert(key == h.cur.key);
+         const ss = h.gt.sessions.?;
+-        const x = try ss.find(h.cur.prompt);
++        const x = try ss.findFor(h.cur.prompt, h.cur.glp_alpha); // IP-567: the request's GLP strength's entries
+         return .{ .hit = if (x) |y| .{ .id = y.id, .pos = y.pos, .ram = y.ram } else null, .miss = ss.store.last };
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index 304ac72e..9af0583d 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -10,6 +10,7 @@ const eh = @import("engram_host.zig");
+ const kvs = @import("cuda_kv.zig");
+ const buffers = @import("buffers.zig");
+ const ced = @import("ced.zig");
++const glp = @import("glp.zig");
+ const rowmode = @import("rowmode.zig");
+ const slots_mod = @import("slots.zig");
+ const graphs = @import("graphs.zig");
+@@ -414,10 +415,34 @@ pub const Sessions = struct {
+     const prompt_kind: u32 = 1;
+ 
+     /// The entries' tag (sessions.Tag's CED field): replay entries never resume full ones, nor full ones replay's.
++    /// IP-567: the current slot's GLP strength, when it is not the boot alpha, keys its own entries (glp.sessionTag);
++    /// a request at the boot alpha keeps today's tag (and the NVMe tier's entries). Every rank: its own slot_alpha.
+     fn tag(s: *const Sessions) u32 {
++        return s.tagFor(s.slotOwnAlpha(s.cur()));
++    }
++
++    fn baseTag(s: *const Sessions) u32 {
+         return if (pf.state(s.f).mode == .replay) ced.tag else ced.tag_fast;
+     }
+ 
++    /// The tag of entries made under GLP strength `own` (null: the boot alpha's).
++    pub fn tagFor(s: *const Sessions, own: ?f32) u32 {
++        return glp.sessionTag(s.baseTag(), own);
++    }
++
++    fn slotOwnAlpha(s: *const Sessions, slot: u32) ?f32 {
++        const st = s.f.glp orelse return null;
++        return st.slotOwnAlpha(slot);
++    }
++
++    /// A request's strength as the tags key it: null when absent, no GLP file is loaded or it is the boot alpha.
++    pub fn requestOwnAlpha(s: *const Sessions, alpha: ?f32) ?f32 {
++        const st = s.f.glp orelse return null;
++        const a = alpha orelse return null;
++        if (!st.steering() or @as(u32, @bitCast(a)) == @as(u32, @bitCast(st.alpha))) return null;
++        return a;
++    }
++
+     /// The slot empty, its pages back (a session entry may hold them), its reservation gone.
+     pub fn reset(s: *Sessions) !void {
+         try s.kx.release();
+@@ -433,11 +458,21 @@ pub const Sessions = struct {
+     }
+ 
+     /// The longest saved entry that strictly prefixes `prompt` (a row must remain to prefill), null: none.
++    /// Under the current slot's GLP strength (its admission set it).
+     pub fn find(s: *Sessions, prompt: []const u32) !?sessions.store.Hit {
++        return s.findTagged(prompt, s.tag());
++    }
++
++    /// IP-567: `find` for a request not yet on a slot (the round planner), under its own GLP strength.
++    pub fn findFor(s: *Sessions, prompt: []const u32, glp_alpha: ?f32) !?sessions.store.Hit {
++        return s.findTagged(prompt, s.tagFor(s.requestOwnAlpha(glp_alpha)));
++    }
++
++    fn findTagged(s: *Sessions, prompt: []const u32, tag_: u32) !?sessions.store.Hit {
+         const ids = try s.gpa.alloc(i32, prompt.len);
+         defer s.gpa.free(ids);
+         for (ids, prompt) |*d, t| d.* = @intCast(t);
+-        const h = (try s.store.find(s.tag(), ids)) orelse return null;
++        const h = (try s.store.find(tag_, ids)) orelse return null;
+         return if (h.pos >= prompt.len) null else h;
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index 00b97e84..2f3f94b0 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -79,7 +79,18 @@ pub const GpuTarget = struct {
+         return .{ .ptr = t, .vtable = &vtable };
+     }
+ 
+-    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages };
++    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages, .glp_alpha = setGlpAlpha };
++
++    /// IP-567: the slot's GLP strength for its next request (null: the boot alpha), on every rank: the leader sends
++    /// op_glp_alpha before the slot's prompt. Without a GLP file the field is accepted and ignored (no operation).
++    fn setGlpAlpha(p: *anyopaque, slot: u32, alpha: ?f32) anyerror!void {
++        const t = self_(p);
++        const st = t.f.glp orelse return;
++        if (!st.steering()) return;
++        const a = try st.setSlot(slot, alpha);
++        if (t.f.leads()) try t.f.link.?.send(&.{ fwd.Forward.op_glp_alpha, slot, @as(i64, @as(u32, @bitCast(a))) });
++        if (!quiet and alpha != null) std.log.scoped(.dsv41).info("glp: slot {d} admitted at glp_alpha {d:.4} (boot {d:.4})", .{ slot, a, st.alpha });
++    }
+ 
+     fn setImages(p: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void {
+         const t = self_(p);
+diff --git a/zig/src/server/anthropic_translate.zig b/zig/src/server/anthropic_translate.zig
+index 356ec76e..e35b63a8 100644
+--- a/zig/src/server/anthropic_translate.zig
++++ b/zig/src/server/anthropic_translate.zig
+@@ -229,7 +229,7 @@ pub fn translate(cx: *Cx, body: Value, count: bool) errors.Refused!Value {
+         if (s != .bool) return cx.refuse("stream must be a boolean");
+         try chat.put(a, "stream", s);
+     }
+-    for ([_][]const u8{ "temperature", "top_p", "top_k", "repetition_penalty", "cache_salt", "keep_seconds" }) |k| if (body.get(k)) |v| try chat.put(a, k, v);
++    for ([_][]const u8{ "temperature", "top_p", "top_k", "repetition_penalty", "cache_salt", "keep_seconds", "glp_alpha" }) |k| if (body.get(k)) |v| try chat.put(a, k, v);
+     if (body.get("stop_sequences")) |stops| {
+         const ok = stops == .array and for (stops.array) |s| {
+             if (s != .string or s.string.len == 0) break false;
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 1661d360..e3500d55 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -60,6 +60,8 @@ pub const Input = struct {
+     prompt_logprobs: ?u8 = null,
+     /// The prompt cache's salt (cache_salt.zig): a hash, 0 for none; states kept under one salt serve only that salt.
+     cache_salt: u64 = 0,
++    /// IP-567: ``glp_alpha`` (or X-GLP-Alpha): the GLP steering strength; null: the server's boot alpha.
++    glp_alpha: ?f32 = null,
+     /// ``keep_seconds`` under --confidential-keep-seconds: seconds this request's kept states live; 0: no keep.
+     keep_seconds: u32 = 0,
+     /// ``echo: true`` on ``/v1/completions``: the reply's text and legacy logprobs start with the prompt's own.
+@@ -438,6 +440,7 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
+     request.salted = salt != 0;
+     request.cache_salt = salt;
+     request.keep_s = input.keep_seconds;
++    request.glp_alpha = input.glp_alpha;
+     var handoff_why: []const u8 = ""; // kv_transfer_params.mcdma_handoff: the state is exported, one token drawn
+     request.handoff = @import("handoff_param.zig").parse(f, &handoff_why) catch return cx.refuse(handoff_why);
+     if (request.handoff != null and input.max_tokens != null and input.max_tokens.? > 1)
+@@ -524,7 +527,7 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
+     };
+     srv.release(preparing, null); // a background request waits only while a foreground one prepares
+     preparing = false;
+-    var gen: Generation = .{ .srv = srv, .a = a, .box = &box, .id = id, .asked = input.cancel, .reply_id = input.id, .seed = if (request.sampling) |v| v.seed else null, .report_seed = input.choices > 1, .sink = sink, .thinking = prepared.reasoning or (srv.text.vtable.format != .kimi and srv.info.capability(.reasoning) and reply_text.isChannel(srv.markers)), .chat = input.prompt == null, .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .ends = input.eos orelse srv.eos, .grammar = if (request.structure) |st| (if (st.after) |t| .{ .after = t } else .on) else .none, .max_tokens = if (input.prompt_only) 0 else request.max_tokens, .tools = input.tools, .token_ids = prepared.token_ids, .return_progress = request.return_progress, .lp = if (request.logprobs != null) .{ .positions = if (sink) |s| s.tokens != null else false, .opts = @import("kept_probs.zig").opts(input.logprobs, input.kept_probs, &request) } else null, .loop_stop = request.loop_stop, .single = fields_mod.flag(input.fields, "tool_call_single") orelse false, .required = fields_mod.flag(input.fields, "tool_call_required") orelse false, .recover = input.prompt == null and request.structure == null, .deadline_ns = prepared.deadline_ns, .message_starts = request.message_starts, .keep_s = request.keep_s };
++    var gen: Generation = .{ .srv = srv, .a = a, .box = &box, .id = id, .asked = input.cancel, .reply_id = input.id, .seed = if (request.sampling) |v| v.seed else null, .report_seed = input.choices > 1, .sink = sink, .thinking = prepared.reasoning or (srv.text.vtable.format != .kimi and srv.info.capability(.reasoning) and reply_text.isChannel(srv.markers)), .chat = input.prompt == null, .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .ends = input.eos orelse srv.eos, .grammar = if (request.structure) |st| (if (st.after) |t| .{ .after = t } else .on) else .none, .max_tokens = if (input.prompt_only) 0 else request.max_tokens, .tools = input.tools, .token_ids = prepared.token_ids, .return_progress = request.return_progress, .lp = if (request.logprobs != null) .{ .positions = if (sink) |s| s.tokens != null else false, .opts = @import("kept_probs.zig").opts(input.logprobs, input.kept_probs, &request) } else null, .loop_stop = request.loop_stop, .single = fields_mod.flag(input.fields, "tool_call_single") orelse false, .required = fields_mod.flag(input.fields, "tool_call_required") orelse false, .recover = input.prompt == null and request.structure == null, .deadline_ns = prepared.deadline_ns, .message_starts = request.message_starts, .keep_s = request.keep_s, .glp_alpha = request.glp_alpha };
+     gen.call_end = @import("chat_inkling2.zig").callEnd(srv, gen.required, request.structure);
+     defer srv.noteRequest(prepared.prompt_len, cached_tokens.within(box.cached, prepared.prompt_len), gen.collected.items.len, box.stats.drafted, box.stats.accepted, box.stats.rounds, received, gen.first_ns, gen.last_ns, box.stats.prefill_seconds, if (box.stats.prefill_seconds != null) box.stats.queued_seconds else null);
+     errdefer if (!gen.engine_done) gen.cancel(); // the engine writes to the mailbox until it says finished
+diff --git a/zig/src/server/chat_generation.zig b/zig/src/server/chat_generation.zig
+index a38dbecc..a07feb40 100644
+--- a/zig/src/server/chat_generation.zig
++++ b/zig/src/server/chat_generation.zig
+@@ -60,6 +60,7 @@ pub const Generation = struct {
+     required: bool = false, // tool_choice "required" or a named function: the reply must call a tool
+     call_end: bool = false, // Inkling 2's required call grammar: its end of message after a complete call ends the turn
+     token_ids: bool, // "return_token_ids": the response's tensorfold block carries the reply's token ids
++    glp_alpha: ?f32 = null, // IP-567: the request's GLP steering strength (null: the boot alpha), in the done line
+     keep_s: u32 = 0, // the request's keep_seconds under --confidential-keep-seconds (0: none asked)
+     return_progress: bool = false, // the engine sends prompt progress and the sink shows it
+     progress_done: u32 = 0, // the rows of the last progress shown
+@@ -534,13 +535,15 @@ pub const Generation = struct {
+         const decode_log_s = if (g.first_ns) |at| @max(0, seconds(done_ns - at)) else 0;
+         var seed_text: [32]u8 = undefined;
+         const seed = if (g.seed) |v| std.fmt.bufPrint(&seed_text, " seed={d}", .{v}) catch unreachable else "";
++        var glp_text: [48]u8 = undefined;
++        const glp = if (g.glp_alpha) |v| std.fmt.bufPrint(&glp_text, " glp_alpha={d:.4}", .{v}) catch "" else "";
+         const rate = if (decode_log_s > 0) @as(f64, @floatFromInt(decode_tokens)) / decode_log_s else 0;
+         reply.queued_s = s.queued_seconds;
+         reply.ttft_s = if (g.first_ns != null) ttft_s else null;
+         reply.decode_tps = rate;
+         var why_text: [64]u8 = undefined;
+         const why_line = @import("cache_why.zig").logged(&why_text, m.stats.prompt_cache);
+-        log.line("done {f} prompt={d} cached={d} thinking={s} effort={s} tokens={d} sha={s} finish={s}{s} rounds={d} accepted={d}/{d} ttft={d:.3} decode={d:.3} elapsed={d:.3} queued={d:.3} tok/s={d:.1}{s}{s}", .{ log.Safe{ .text = g.reply_id }, prompt_len, reply.cached_tokens, if (thinking) "True" else "False", if (thinking) effort orelse "none" else "none", g.collected.items.len, sha, reason, cycle, s.rounds, s.accepted, s.drafted, ttft_s, decode_log_s, @max(0, seconds(done_ns - received)), s.queued_seconds, rate, seed, why_line });
++        log.line("done {f} prompt={d} cached={d} thinking={s} effort={s} tokens={d} sha={s} finish={s}{s} rounds={d} accepted={d}/{d} ttft={d:.3} decode={d:.3} elapsed={d:.3} queued={d:.3} tok/s={d:.1}{s}{s}{s}", .{ log.Safe{ .text = g.reply_id }, prompt_len, reply.cached_tokens, if (thinking) "True" else "False", if (thinking) effort orelse "none" else "none", g.collected.items.len, sha, reason, cycle, s.rounds, s.accepted, s.drafted, ttft_s, decode_log_s, @max(0, seconds(done_ns - received)), s.queued_seconds, rate, seed, glp, why_line });
+         return reply;
+     }
+ };
+diff --git a/zig/src/server/glp_alpha.zig b/zig/src/server/glp_alpha.zig
+new file mode 100644
+index 00000000..72dda53d
+--- /dev/null
++++ b/zig/src/server/glp_alpha.zig
+@@ -0,0 +1,39 @@
++//! IP-567: a request's GLP steering strength (``glp_alpha`` in the body, else the ``X-GLP-Alpha`` header).
++const std = @import("std");
++const json = @import("json");
++const errors = @import("errors.zig");
++const Cx = errors.Cx;
++
++/// The largest strength a request may ask for.
++pub const most: f64 = 4.0;
++
++const message = "glp_alpha must be a finite number from 0 to 4";
++
++/// The body's ``glp_alpha``; null when absent (the server's boot alpha applies).
++pub fn field(cx: *Cx, body: json.Value) errors.Refused!?f32 {
++    const v = body.field("glp_alpha") orelse return null;
++    if (v == .bool) return cx.refuse(message);
++    const x = v.float64() orelse return cx.refuse(message);
++    return try check(cx, x);
++}
++
++/// The ``X-GLP-Alpha`` header's value (taken only when the body has no ``glp_alpha``).
++pub fn header(cx: *Cx, text: []const u8) errors.Refused!f32 {
++    const t = std.mem.trim(u8, text, " \t");
++    const x = std.fmt.parseFloat(f64, t) catch return cx.refuse("X-GLP-Alpha must be a finite number from 0 to 4");
++    return check(cx, x);
++}
++
++fn check(cx: *Cx, x: f64) errors.Refused!f32 {
++    if (!std.math.isFinite(x) or x < 0 or x > most) return cx.refuse(message);
++    return @floatCast(x);
++}
++
++test "glp_alpha: range and header" {
++    var cx: Cx = .{ .a = std.testing.allocator };
++    try std.testing.expectEqual(@as(f32, 1.5), try header(&cx, " 1.5 "));
++    try std.testing.expectError(error.Refused, header(&cx, "4.01"));
++    try std.testing.expectError(error.Refused, header(&cx, "nan"));
++    try std.testing.expectError(error.Refused, header(&cx, "-0.1"));
++    try std.testing.expectEqual(@as(f32, 0), try header(&cx, "0"));
++}
+diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
+index ccf02db1..e736db9e 100644
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -179,6 +179,7 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
+         return cx.refuse("return_progress cannot be served with n above 1 or a list of prompts");
+     input.logprobs = logprobs;
+     input.cache_salt = try @import("cache_salt.zig").field(&srv.tool_ids, cx, body);
++    input.glp_alpha = try @import("glp_alpha.zig").field(cx, body);
+     input.keep_seconds = try @import("keep_seconds.zig").field(srv.config.confidential_keep_seconds, cx, body);
+     input.kept_probs = try @import("kept_probs.zig").asked(cx, body, logprobs);
+     try @import("completion_echo.zig").plan(srv, cx, body, &input, !is_chat, streamed);
+@@ -272,6 +273,16 @@ pub fn runNamed(srv: *Server, a: Allocator, out: Out, gone: Gone, is_chat: bool,
+     cancel_ids.registry.add(srv.io, &names, &asked);
+     defer cancel_ids.registry.remove(srv.io, &names, &asked);
+     p.input.cancel = &asked.asked;
++    // IP-567: the header sets the strength only when the body has none
++    if (p.input.glp_alpha == null) if (gone.conn.header("X-GLP-Alpha")) |text| {
++        p.input.glp_alpha = @import("glp_alpha.zig").header(&cx, text) catch |e| {
++            if (e == error.OutOfMemory) cx.message = "out of memory";
++            logRefused(id, cx.message);
++            const body = errorBody(a, &cx, field) catch return;
++            observed.vt.reply(observed.ctx, cx.status(), wrapError(a, body) catch return);
++            return;
++        };
++    };
+     p.input.cache_salt = if (p.input.keep_seconds > 0)
+         @import("keep_seconds.zig").keepSalt(&srv.tool_ids, p.input.cache_salt, gone.conn.key_digest)
+     else

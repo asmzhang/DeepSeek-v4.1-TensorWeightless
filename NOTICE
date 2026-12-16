@@ -1,0 +1,7 @@
+DeepSeek-v4.1-TensorWeightless
+Copyright 2026 abliter8-ai
+
+This repo holds patches against, and a configuration for:
+- MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks (Apache-2.0), commit f740dc9
+- ashhart/TensorFold (Apache-2.0), commit 83b5b7f1
+The steering file format follows msuiche/weightless (Apache-2.0), GLP spec version 3.

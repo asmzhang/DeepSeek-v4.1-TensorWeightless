@@ -1,0 +1,31 @@
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 6e97690d..602dbad5 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -647,7 +647,7 @@ pub const Ops = struct {
+     /// kvsplit pack (compact): this rank's owned selected rows first, lens[W] each owner's bytes; block 256.
+     pub fn kvPack(o: Ops, a: kvsplit.PackArgs) !void {
+         const f = o.f.kv_pack orelse return error.Unsupported;
+-        if (a.row_bytes == 0 or a.row_bytes % 8 != 0 or a.k == 0 or a.world == 0 or a.world > 8 or a.psh > 30) return error.Shape;
++        if (a.row_bytes == 0 or a.row_bytes % 8 != 0 or a.k == 0 or (a.world & 0xF) == 0 or (a.world & 0xF) > 8 or a.psh > 30) return error.Shape;
+         const n = @as(u64, a.rows) * a.k;
+         if (n == 0) return;
+         var args: cuda.Args = .{};
+@@ -659,7 +659,7 @@ pub const Ops = struct {
+     pub fn kvDedup(o: Ops, d: kvsplit.DedupArgs) !void {
+         const fs = o.f.kv_dedup orelse return error.Unsupported;
+         const a = d.p;
+-        if (a.row_bytes == 0 or a.row_bytes % 8 != 0 or a.k == 0 or a.world == 0 or a.world > 8 or a.psh > 30) return error.Shape;
++        if (a.row_bytes == 0 or a.row_bytes % 8 != 0 or a.k == 0 or (a.world & 0xF) == 0 or (a.world & 0xF) > 8 or a.psh > 30) return error.Shape;
+         const n = @as(u64, a.rows) * a.k;
+         if (n == 0) return;
+         const blocks: usize = @intCast((n + 255) / 256);
+@@ -673,7 +673,7 @@ pub const Ops = struct {
+     /// kvsplit hist_gather + hist_tok: the history union's M rows of this rank and the selection's tokens.
+     pub fn kvHistory(o: Ops, a: kvsplit.HistArgs) !void {
+         const fs = o.f.kv_hist orelse return error.Unsupported;
+-        if (a.row_bytes == 0 or a.row_bytes % 8 != 0 or a.k == 0 or a.world == 0 or a.world > 8 or a.psh > 30) return error.Shape;
++        if (a.row_bytes == 0 or a.row_bytes % 8 != 0 or a.k == 0 or (a.world & 0xF) == 0 or (a.world & 0xF) > 8 or a.psh > 30) return error.Shape;
+         const words = @as(u64, a.m) * (a.row_bytes / 8);
+         const n = @as(u64, a.rows) * a.k;
+         for (fs, [2]u64{ words, n }) |f, w| {

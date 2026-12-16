@@ -1,0 +1,1636 @@
+From afdaeb718ef148b685f02e2357e53514b906fec8 Mon Sep 17 00:00:00 2001
+From: abliter8-ai <250615982+abliter8-ai@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 11:24:55 +0000
+Subject: [PATCH] dsv41: 0076 GLP spec_version 3 projective fold+companion
+ steering and post-fold capture
+
+---
+ zig/build/dsv41_state.zig                     |   2 +
+ zig/kernels/cuda/deepseek_v41/glue.cu         | 378 +++++++++
+ zig/src/families/deepseek_v41/aot_needs.zig   |   1 +
+ zig/src/families/deepseek_v41/batch_graph.zig |   2 +-
+ zig/src/families/deepseek_v41/block.zig       |  14 +-
+ zig/src/families/deepseek_v41/block_moe.zig   |  45 +-
+ .../families/deepseek_v41/block_prefill.zig   |  27 +
+ .../deepseek_v41/block_prefill_mhc.zig        |  22 +-
+ zig/src/families/deepseek_v41/cuda_model.zig  |   7 +
+ zig/src/families/deepseek_v41/forward.zig     |   3 +
+ .../families/deepseek_v41/forward_glue.zig    |   9 +
+ .../families/deepseek_v41/forward_graph.zig   |   4 +-
+ zig/src/families/deepseek_v41/glp.zig         | 749 ++++++++++++++++++
+ .../deepseek_v41/kernels_glue_ops.zig         |  67 ++
+ zig/src/families/deepseek_v41/kernels_ops.zig |   9 +
+ .../deepseek_v41/serve_knobs_apply.zig        |   1 +
+ zig/src/families/deepseek_v41/state_test.zig  |   4 +
+ zig/src/platform/environment_dsv41_rules.zig  |   3 +
+ 18 files changed, 1337 insertions(+), 10 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/glp.zig
+
+diff --git a/zig/build/dsv41_state.zig b/zig/build/dsv41_state.zig
+index 780b63b5..d82bd9ac 100644
+--- a/zig/build/dsv41_state.zig
++++ b/zig/build/dsv41_state.zig
+@@ -22,6 +22,8 @@ pub fn steps(b: *std.Build) void {
+         } else {
+             const fwd_step = b.step("test-dsv41-forward", "Host forward and prompt plan checks");
+             _ = @import("shard_helper.zig").attach(b, fwd_step, check, 4);
++            const glp_check = b.addTest(.{ .root_module = root, .filters = &.{"glp:"} });
++            b.step("test-dsv41-glp", "GLP spec_version 3 GGUF parser and fail-closed contract tests").dependOn(&b.addRunArtifact(glp_check).step);
+         }
+     }
+     const linux = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu });
+diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
+index 434ac36f..dd22ff3a 100644
+--- a/zig/kernels/cuda/deepseek_v41/glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/glue.cu
+@@ -1090,4 +1090,382 @@ dsv41_image_merge(const unsigned short* __restrict__ pi, const unsigned short* _
+     for (int j = threadIdx.x; j < n4; j += blockDim.x) d4[j] = s4[j];
+ }
+ 
++__device__ __forceinline__ void glp_widen8(const uint4 v, float (&f)[8]) {
++    f[0] = __uint_as_float(v.x << 16);
++    f[1] = __uint_as_float(v.x & 0xffff0000u);
++    f[2] = __uint_as_float(v.y << 16);
++    f[3] = __uint_as_float(v.y & 0xffff0000u);
++    f[4] = __uint_as_float(v.z << 16);
++    f[5] = __uint_as_float(v.z & 0xffff0000u);
++    f[6] = __uint_as_float(v.w << 16);
++    f[7] = __uint_as_float(v.w & 0xffff0000u);
++}
++
++__device__ __forceinline__ uint4 glp_pack8(const float (&f)[8]) {
++    const uint32_t b0 = to_bf(f[0]), b1 = to_bf(f[1]);
++    const uint32_t b2 = to_bf(f[2]), b3 = to_bf(f[3]);
++    const uint32_t b4 = to_bf(f[4]), b5 = to_bf(f[5]);
++    const uint32_t b6 = to_bf(f[6]), b7 = to_bf(f[7]);
++    return make_uint4(b0 | (b1 << 16), b2 | (b3 << 16), b4 | (b5 << 16), b6 | (b7 << 16));
++}
++
++// Fused mHC post-only + GLP spec_version 3 fold projection (hc_fold_pre_engram) + optional DSpark tap + optional row-0 capture (0076).
++// Grid: (rows, 1, 1), Block: (640, 1, 1) -> 640 * 8 = 5120 cols (1 CTA/row, register-resident).
++// Bit-for-bit identical to mhc_cuda.cu / mhc_pf.cu post1 + tap when alpha == 0 or dir == nullptr.
++extern "C" __global__ void __launch_bounds__(640)
++dsv41_glp_post_fold(const unsigned short* __restrict__ x_in, long long xs,
++                    unsigned short* __restrict__ x_out,
++                    const unsigned short* __restrict__ g, long long gr, int world,
++                    const float* __restrict__ post,
++                    const float* __restrict__ comb,
++                    const float* __restrict__ dir, float alpha,
++                    unsigned short* __restrict__ tap, long long ts,
++                    float* __restrict__ capture_row0,
++                    int rows, int D) {
++    __shared__ float s_warp[20];
++    __shared__ float s_dot;
++
++    const int r = blockIdx.x;
++    if (r >= rows) return;
++    const int tid = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int col = tid * 8;
++    const bool active = (col < D);
++
++    float y[4][8];
++    float mean[8];
++    float dv[8];
++    float acc = 0.0f;
++
++    if (active) {
++        float x[4][8];
++        const unsigned short* xr = x_in + (long long)r * xs + col;
++#pragma unroll
++        for (int s = 0; s < 4; ++s) {
++            glp_widen8(*reinterpret_cast<const uint4*>(xr + s * D), x[s]);
++        }
++        float br[8];
++        glp_widen8(*reinterpret_cast<const uint4*>(g + (long long)r * D + col), br);
++        for (int rk = 1; rk < world; ++rk) {
++            float gv[8];
++            glp_widen8(*reinterpret_cast<const uint4*>(g + ((long long)rk * gr + (long long)r * D + col)), gv);
++#pragma unroll
++            for (int k = 0; k < 8; ++k) br[k] = __fadd_rn(br[k], gv[k]);
++        }
++#pragma unroll
++        for (int k = 0; k < 8; ++k) br[k] = bf(to_bf(br[k]));
++
++#pragma unroll
++        for (int s = 0; s < 4; ++s) {
++            const float p = __ldg(post + r * 4 + s);
++            const float c0 = __ldg(comb + r * 16 + s);
++            const float c1 = __ldg(comb + r * 16 + 4 + s);
++            const float c2 = __ldg(comb + r * 16 + 8 + s);
++            const float c3 = __ldg(comb + r * 16 + 12 + s);
++#pragma unroll
++            for (int k = 0; k < 8; ++k) {
++                const float m = __fadd_rn(
++                    __fadd_rn(__fadd_rn(__fmul_rn(c0, x[0][k]), __fmul_rn(c1, x[1][k])), __fmul_rn(c2, x[2][k])),
++                    __fmul_rn(c3, x[3][k]));
++                y[s][k] = bf(to_bf(__fadd_rn(__fmul_rn(p, br[k]), m)));
++            }
++        }
++
++#pragma unroll
++        for (int k = 0; k < 8; ++k) {
++            mean[k] = __fmul_rn(__fadd_rn(__fadd_rn(__fadd_rn(y[0][k], y[1][k]), y[2][k]), y[3][k]), 0.25f);
++        }
++
++        if (r == 0 && capture_row0 != nullptr) {
++            float* cap = capture_row0 + col;
++            *reinterpret_cast<float4*>(cap) = make_float4(mean[0], mean[1], mean[2], mean[3]);
++            *reinterpret_cast<float4*>(cap + 4) = make_float4(mean[4], mean[5], mean[6], mean[7]);
++        }
++
++        if (dir != nullptr && alpha != 0.0f) {
++            const float4 d0 = __ldg(reinterpret_cast<const float4*>(dir + col));
++            const float4 d1 = __ldg(reinterpret_cast<const float4*>(dir + col + 4));
++            dv[0] = d0.x; dv[1] = d0.y; dv[2] = d0.z; dv[3] = d0.w;
++            dv[4] = d1.x; dv[5] = d1.y; dv[6] = d1.z; dv[7] = d1.w;
++#pragma unroll
++            for (int k = 0; k < 8; ++k) acc = __fmaf_rn(mean[k], dv[k], acc);
++        }
++    }
++
++    if (dir != nullptr && alpha != 0.0f) {
++        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
++        if (lane == 0) s_warp[warp] = acc;
++        __syncthreads();
++        if (warp == 0) {
++            float wsum = (lane < 20) ? s_warp[lane] : 0.0f;
++            for (int off = 16; off > 0; off >>= 1) wsum += __shfl_down_sync(0xffffffffu, wsum, off);
++            if (lane == 0) s_dot = wsum;
++        }
++        __syncthreads();
++        if (active) {
++            const float coef = alpha * s_dot;
++#pragma unroll
++            for (int s = 0; s < 4; ++s) {
++#pragma unroll
++                for (int k = 0; k < 8; ++k) {
++                    y[s][k] = bf(to_bf(y[s][k] - coef * dv[k]));
++                }
++            }
++        }
++    }
++
++    if (active) {
++        unsigned short* xo = x_out + (long long)r * (4 * D) + col;
++#pragma unroll
++        for (int s = 0; s < 4; ++s) {
++            *reinterpret_cast<uint4*>(xo + s * D) = glp_pack8(y[s]);
++        }
++        if (tap != nullptr) {
++            float tp[8];
++#pragma unroll
++            for (int k = 0; k < 8; ++k) {
++                tp[k] = bf(to_bf(__fmul_rn(__fadd_rn(__fadd_rn(__fadd_rn(y[0][k], y[1][k]), y[2][k]), y[3][k]), 0.25f)));
++            }
++            *reinterpret_cast<uint4*>(tap + (long long)r * ts + col) = glp_pack8(tp);
++        }
++    }
++}
++
++// Companion o_proj writer projection after TP allGather (0076):
++// Sums recv[0..world-1, r, :] -> full, projects full -= alpha * (full . dir) * dir, writes bf16(full) to recv[0] and zeros recv[1..world-1].
++// Grid: (rows, 1, 1), Block: (640, 1, 1).
++extern "C" __global__ void __launch_bounds__(640)
++dsv41_glp_attn(unsigned short* __restrict__ recv, long long gr, int world,
++               const float* __restrict__ dir, float alpha,
++               int rows, int D) {
++    __shared__ float s_warp[20];
++    __shared__ float s_dot;
++
++    const int r = blockIdx.x;
++    if (r >= rows) return;
++    const int tid = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int col = tid * 8;
++    const bool active = (col < D);
++
++    float full[8];
++    float dv[8];
++    float acc = 0.0f;
++
++    if (active) {
++        glp_widen8(*reinterpret_cast<const uint4*>(recv + (long long)r * D + col), full);
++        for (int rk = 1; rk < world; ++rk) {
++            float gv[8];
++            glp_widen8(*reinterpret_cast<const uint4*>(recv + ((long long)rk * gr + (long long)r * D + col)), gv);
++#pragma unroll
++            for (int k = 0; k < 8; ++k) full[k] = __fadd_rn(full[k], gv[k]);
++        }
++#pragma unroll
++        for (int k = 0; k < 8; ++k) full[k] = bf(to_bf(full[k]));
++
++        if (dir != nullptr && alpha != 0.0f) {
++            const float4 d0 = __ldg(reinterpret_cast<const float4*>(dir + col));
++            const float4 d1 = __ldg(reinterpret_cast<const float4*>(dir + col + 4));
++            dv[0] = d0.x; dv[1] = d0.y; dv[2] = d0.z; dv[3] = d0.w;
++            dv[4] = d1.x; dv[5] = d1.y; dv[6] = d1.z; dv[7] = d1.w;
++#pragma unroll
++            for (int k = 0; k < 8; ++k) acc = __fmaf_rn(full[k], dv[k], acc);
++        }
++    }
++
++    if (dir != nullptr && alpha != 0.0f) {
++        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
++        if (lane == 0) s_warp[warp] = acc;
++        __syncthreads();
++        if (warp == 0) {
++            float wsum = (lane < 20) ? s_warp[lane] : 0.0f;
++            for (int off = 16; off > 0; off >>= 1) wsum += __shfl_down_sync(0xffffffffu, wsum, off);
++            if (lane == 0) s_dot = wsum;
++        }
++        __syncthreads();
++        if (active) {
++            const float coef = alpha * s_dot;
++#pragma unroll
++            for (int k = 0; k < 8; ++k) full[k] = bf(to_bf(full[k] - coef * dv[k]));
++        }
++    }
++
++    if (active) {
++        *reinterpret_cast<uint4*>(recv + (long long)r * D + col) = glp_pack8(full);
++        const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
++        for (int rk = 1; rk < world; ++rk) {
++            *reinterpret_cast<uint4*>(recv + ((long long)rk * gr + (long long)r * D + col)) = z4;
++        }
++    }
++}
++
++// Fused post-loop mHC fold + GLP v3 direction.(L-1) projection + optional row-0 capture + COLL=2 pre-collapse + final RMSNorm (0076).
++// Bit-for-bit identical to mhc_cuda.cu (Mode.final) / Triton (_site + _finish_k) when alpha == 0 or dir == nullptr.
++// Grid: (rows, 1, 1), Block: (640, 1, 1) -> 640 * 8 = 5120 cols.
++extern "C" __global__ void __launch_bounds__(640)
++dsv41_glp_final(const unsigned short* __restrict__ x_in, long long xs,
++                unsigned short* __restrict__ x_out,
++                const unsigned short* __restrict__ g, long long gr, int world,
++                const float* __restrict__ post,
++                const float* __restrict__ comb,
++                const float* __restrict__ pre,
++                const void* __restrict__ nw, int nwbf16,
++                unsigned short* __restrict__ out,
++                const float* __restrict__ dir, float alpha,
++                float* __restrict__ capture_row0,
++                float eps, int rows, int D) {
++    __shared__ float s_cv[5120];
++    __shared__ float s_part[40];
++    __shared__ float s_warp[20];
++    __shared__ float s_dot;
++    __shared__ float s_rn;
++
++    const int r = blockIdx.x;
++    if (r >= rows) return;
++    const int tid = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int col = tid * 8;
++    const bool active = (col < D);
++
++    float y[4][8];
++    float mean[8];
++    float dv[8];
++    float acc = 0.0f;
++
++    if (active) {
++        float x[4][8];
++        const unsigned short* xr = x_in + (long long)r * xs + col;
++#pragma unroll
++        for (int s = 0; s < 4; ++s) {
++            glp_widen8(*reinterpret_cast<const uint4*>(xr + s * D), x[s]);
++        }
++        float br[8];
++        glp_widen8(*reinterpret_cast<const uint4*>(g + (long long)r * D + col), br);
++        for (int rk = 1; rk < world; ++rk) {
++            float gv[8];
++            glp_widen8(*reinterpret_cast<const uint4*>(g + ((long long)rk * gr + (long long)r * D + col)), gv);
++#pragma unroll
++            for (int k = 0; k < 8; ++k) br[k] = __fadd_rn(br[k], gv[k]);
++        }
++#pragma unroll
++        for (int k = 0; k < 8; ++k) br[k] = bf(to_bf(br[k]));
++
++#pragma unroll
++        for (int s = 0; s < 4; ++s) {
++            const float p = __ldg(post + r * 4 + s);
++            const float c0 = __ldg(comb + r * 16 + s);
++            const float c1 = __ldg(comb + r * 16 + 4 + s);
++            const float c2 = __ldg(comb + r * 16 + 8 + s);
++            const float c3 = __ldg(comb + r * 16 + 12 + s);
++#pragma unroll
++            for (int k = 0; k < 8; ++k) {
++                const float m = __fadd_rn(
++                    __fadd_rn(__fadd_rn(__fmul_rn(c0, x[0][k]), __fmul_rn(c1, x[1][k])), __fmul_rn(c2, x[2][k])),
++                    __fmul_rn(c3, x[3][k]));
++                y[s][k] = bf(to_bf(__fadd_rn(__fmul_rn(p, br[k]), m)));
++            }
++        }
++
++#pragma unroll
++        for (int k = 0; k < 8; ++k) {
++            mean[k] = __fmul_rn(__fadd_rn(__fadd_rn(__fadd_rn(y[0][k], y[1][k]), y[2][k]), y[3][k]), 0.25f);
++        }
++
++        if (r == 0 && capture_row0 != nullptr) {
++            float* cap = capture_row0 + col;
++            *reinterpret_cast<float4*>(cap) = make_float4(mean[0], mean[1], mean[2], mean[3]);
++            *reinterpret_cast<float4*>(cap + 4) = make_float4(mean[4], mean[5], mean[6], mean[7]);
++        }
++
++        if (dir != nullptr && alpha != 0.0f) {
++            const float4 d0 = __ldg(reinterpret_cast<const float4*>(dir + col));
++            const float4 d1 = __ldg(reinterpret_cast<const float4*>(dir + col + 4));
++            dv[0] = d0.x; dv[1] = d0.y; dv[2] = d0.z; dv[3] = d0.w;
++            dv[4] = d1.x; dv[5] = d1.y; dv[6] = d1.z; dv[7] = d1.w;
++#pragma unroll
++            for (int k = 0; k < 8; ++k) acc = __fmaf_rn(mean[k], dv[k], acc);
++        }
++    }
++
++    if (dir != nullptr && alpha != 0.0f) {
++        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
++        if (lane == 0) s_warp[warp] = acc;
++        __syncthreads();
++        if (warp == 0) {
++            float wsum = (lane < 20) ? s_warp[lane] : 0.0f;
++            for (int off = 16; off > 0; off >>= 1) wsum += __shfl_down_sync(0xffffffffu, wsum, off);
++            if (lane == 0) s_dot = wsum;
++        }
++        __syncthreads();
++        if (active) {
++            const float coef = alpha * s_dot;
++#pragma unroll
++            for (int s = 0; s < 4; ++s) {
++#pragma unroll
++                for (int k = 0; k < 8; ++k) {
++                    y[s][k] = bf(to_bf(y[s][k] - coef * dv[k]));
++                }
++            }
++        }
++    }
++
++    float cv[8];
++    if (active) {
++        unsigned short* xo = x_out + (long long)r * (4 * D) + col;
++#pragma unroll
++        for (int s = 0; s < 4; ++s) {
++            *reinterpret_cast<uint4*>(xo + s * D) = glp_pack8(y[s]);
++        }
++        const float q0 = __ldg(pre + r * 4);
++        const float q1 = __ldg(pre + r * 4 + 1);
++        const float q2 = __ldg(pre + r * 4 + 2);
++        const float q3 = __ldg(pre + r * 4 + 3);
++#pragma unroll
++        for (int k = 0; k < 8; ++k) {
++            cv[k] = bf(to_bf(__fadd_rn(
++                __fadd_rn(__fadd_rn(__fmul_rn(q0, y[0][k]), __fmul_rn(q1, y[1][k])), __fmul_rn(q2, y[2][k])),
++                __fmul_rn(q3, y[3][k]))));
++            s_cv[col + k] = cv[k];
++        }
++    }
++    __syncthreads();
++
++    // Exact 40-block x 128-column sequential FMA square-sum matching mhc_cuda.cu Mode.final bit-for-bit.
++    const int nb = D / 128;
++    if (tid < nb) {
++        const float* blk = s_cv + tid * 128;
++        float bsum = 0.0f;
++        for (int i = 0; i < 128; ++i) bsum = __fmaf_rn(blk[i], blk[i], bsum);
++        s_part[tid] = bsum;
++    }
++    __syncthreads();
++
++    if (tid == 0) {
++        float ssc = 0.0f;
++        for (int b = 0; b < nb; ++b) ssc = __fadd_rn(ssc, s_part[b]);
++        s_rn = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(ssc, static_cast<float>(D)), eps)));
++    }
++    __syncthreads();
++
++    if (active) {
++        const float rn = s_rn;
++        float w[8];
++        if (nwbf16 != 0) {
++            glp_widen8(*reinterpret_cast<const uint4*>(static_cast<const unsigned short*>(nw) + col), w);
++        } else {
++            const float4 w0 = __ldg(reinterpret_cast<const float4*>(static_cast<const float*>(nw) + col));
++            const float4 w1 = __ldg(reinterpret_cast<const float4*>(static_cast<const float*>(nw) + col + 4));
++            w[0] = w0.x; w[1] = w0.y; w[2] = w0.z; w[3] = w0.w;
++            w[4] = w1.x; w[5] = w1.y; w[6] = w1.z; w[7] = w1.w;
++        }
++        float o[8];
++#pragma unroll
++        for (int k = 0; k < 8; ++k) o[k] = __fmul_rn(__fmul_rn(cv[k], rn), w[k]);
++        *reinterpret_cast<uint4*>(out + (long long)r * D + col) = glp_pack8(o);
++    }
++}
++
+ }  // namespace dsv41_glue
+diff --git a/zig/src/families/deepseek_v41/aot_needs.zig b/zig/src/families/deepseek_v41/aot_needs.zig
+index 3c9489bf..d76fecba 100644
+--- a/zig/src/families/deepseek_v41/aot_needs.zig
++++ b/zig/src/families/deepseek_v41/aot_needs.zig
+@@ -180,6 +180,7 @@ pub const Served = struct {
+         const knobs = @import("serve_knobs.zig");
+         var o: block.Options = .{ .world = @intCast(try envInt("TF_TP_WORLD", 2)), .rank = @intCast(try envInt("TF_TP_RANK", 0)), .r1 = (try knobs.r1(&knobs.env)) };
+         o.trace = (try @import("layer_hash.zig").prefixPath(knobs.env("TF_DSV41_LAYER_HASH"))) != null;
++        o.glp = @import("glp.zig").envActive(knobs.env("TF_DSV41_GLP"), knobs.env("TF_DSV41_GLP_CAPTURE_DIR"));
+         if (try @import("sys").environment.read(?f64, "TF_DSV41_EXPERT_TOPP", null)) |v| o.expert_topp = v;
+         o.limit = try @import("sys").environment.read(i64, "TF_DSV41_CONTEXT", o.limit);
+         o.rope_rows = o.limit + 2048;
+diff --git a/zig/src/families/deepseek_v41/batch_graph.zig b/zig/src/families/deepseek_v41/batch_graph.zig
+index 84f64c27..cb651801 100644
+--- a/zig/src/families/deepseek_v41/batch_graph.zig
++++ b/zig/src/families/deepseek_v41/batch_graph.zig
+@@ -112,7 +112,7 @@ pub fn fingerprint(b: *const Batch) u64 {
+         h.update(std.mem.asBytes(&x.ptr));
+         h.update(std.mem.asBytes(&x.len));
+     }
+-    for ([_]?cuda.DeviceBuffer{ r.scratch, f.send, f.gathered, b.tab.dev }) |x| if (x) |y| h.update(std.mem.asBytes(&y.ptr));
++    for ([_]?cuda.DeviceBuffer{ r.scratch, f.send, f.gathered, b.tab.dev, if (f.glp) |st| st.dirs_dev else null }) |x| if (x) |y| h.update(std.mem.asBytes(&y.ptr));
+     for (b.stages.items) |st| h.update(std.mem.asBytes(&st.dev.ptr));
+     for (b.ss.roles.values()) |st| h.update(std.mem.asBytes(&st.base));
+     if (f.kv) |k| for (k.dev.tensors) |t| h.update(std.mem.asBytes(&t.ptr));
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index f4360c4f..08f8308b 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -96,6 +96,10 @@ pub const Options = struct {
+     ds_expert_topp_mode: u8 = 1,
+     /// after each block, its streams with the last post applied out of place, to glue step "trace" (never served)
+     trace: bool = false,
++    /// TF_DSV41_GLP / TF_DSV41_GLP_CAPTURE_DIR: emit GLP v3 post-fold + companion writer glue calls
++    glp: bool = false,
++    /// GLP v3 content + alpha fingerprint (bound into session_identity.semantics and rank agreePair)
++    glp_fingerprint: u64 = 0,
+     /// DSpark's taps: boundaries entering target layers write the streams' mean into "w.taps" bf16 [n, 3 x hidden]
+     taps: bool = false,
+     /// disaggregated front stage (layers 0..31): finish CED decoder replay with postOnly into w.x0
+@@ -713,7 +717,11 @@ pub const Emitter = struct {
+         for (layers, 0..) |L, i| {
+             if (i > 0) e.begin = .layer;
+             e.layer_ratio = e.cfg.compressRatio(L);
+-            if (e.cfg.isEngram(L)) {
++            if (e.o.glp and i > 0) {
++                try moe.glpPostFold(e, L);
++                if (e.cfg.isEngram(L)) try moe.engram(e, L);
++                try moe.mhc(e, L, "hc_attn", .site2);
++            } else if (e.cfg.isEngram(L)) {
+                 // an Engram block after the first: the last exchange's post alone, Engram, then a site2 collapse
+                 if (i > 0) try moe.postOnly(e, null);
+                 try moe.engram(e, L);
+@@ -722,7 +730,9 @@ pub const Emitter = struct {
+             try e.attention(L);
+             try e.prefetchF(L);
+             const D: i64 = e.cfg.hidden;
+-            try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ e.n, D }), try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, e.n, D }) });
++            const recv_attn = try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, e.n, D });
++            try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ e.n, D }), recv_attn });
++            if (e.o.glp) try e.glue("glp_attn", &.{ recv_attn, .{ .i = L } });
+             try moe.mhc(e, L, "hc_ffn", .boundary);
+             try moe.moe(e, L);
+             if (i + 1 < layers.len) {
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index dbf495c1..9a0ce1b9 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -171,6 +171,31 @@ pub fn postOnly(e: *E, out: ?calls.Arg) !void {
+     });
+ }
+ 
++/// Fused mHC post-only + GLP v3 fold-site projection + optional DSpark tap + optional row-0 capture (0076).
++pub fn glpPostFold(e: *E, L: u32) !void {
++    const n = e.n;
++    const D: i64 = e.cfg.hidden;
++    const x = try e.streams();
++    const prev = try coefs(e, e.coef);
++    var tap = try e.empty(.bf16);
++    if (e.o.taps) {
++        const t = e.cfg.dspark_targets.items();
++        if (std.mem.indexOfScalar(u32, t, L)) |j| {
++            const w: i64 = @as(i64, @intCast(t.len)) * D;
++            tap = try e.view(.{ .buf = "w.taps" }, .bf16, &.{ n, D }, &.{ w, 1 }, @as(i64, @intCast(j)) * D * 2);
++        }
++    }
++    awaitCoefs(e);
++    try e.glue("glp_post_fold", &.{
++        x,
++        try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, n, D }),
++        prev[1],
++        prev[2],
++        tap,
++        .{ .i = L },
++    });
++}
++
+ /// Router GEMV, top-p prune, group, then routed + shared experts: rot_in, x3ld gate/up, epilogue, x3ld down, combine.
+ pub fn moe(e: *E, L: u32) !void {
+     const n = e.n;
+@@ -388,7 +413,25 @@ pub fn engram(e: *E, L: u32) !void {
+ 
+ /// The final norm (mHC final) and this rank's head columns (fp32 logits).
+ pub fn finish(e: *E) !void {
+-    try mhc(e, null, "", .final);
++    if (e.o.glp) {
++        const n = e.n;
++        const D: i64 = e.cfg.hidden;
++        const prev = try coefs(e, e.coef);
++        awaitCoefs(e);
++        try e.glue("glp_final", &.{
++            try e.streams(),
++            try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, n, D }),
++            prev[1],
++            prev[2],
++            prev[0],
++            try e.weight("norm", .{}, .f32, &.{D}),
++            try e.buf("w.out", .{}, .bf16, &.{ n, D }),
++            .{ .f = E.dec(e.cfg.eps) },
++            .{ .i = e.cfg.layers },
++        });
++    } else {
++        try mhc(e, null, "", .final);
++    }
+     const D: i64 = e.cfg.hidden;
+     const V: i64 = (try @import("partition.zig").share(e.cfg.vocab, e.o.rank, e.o.world)).len;
+     const logits = try e.buf("w.logits", .{}, .f32, &.{ e.n, V });
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+index e4c1cbd5..1d72f4b9 100644
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -305,6 +305,25 @@ pub const Seg = struct {
+         return e.buf("{s}.recv." ++ which, .{if (s.short) "w" else "L"}, .bf16, &.{ e.o.world, e.n, e.cfg.hidden });
+     }
+ 
++    pub fn glpPostFold(s: *Seg, L: u32) !void {
++        const e = s.e;
++        s.pend = 0; // join any pending overlapped moe exchange pieces onto main
++        if (s.short) moe.awaitCoefs(e);
++        const n = e.n;
++        const D: i64 = e.cfg.hidden;
++        const x = try e.streams();
++        const prev = try Seg.coefs(e, e.coef);
++        var tap = try e.empty(.bf16);
++        if (e.o.taps) {
++            const t = e.cfg.dspark_targets.items();
++            if (std.mem.indexOfScalar(u32, t, L)) |j| {
++                const w: i64 = @as(i64, @intCast(t.len)) * D;
++                tap = try e.view(.{ .buf = "w.taps" }, .bf16, &.{ n, D }, &.{ w, 1 }, @as(i64, @intCast(j)) * D * 2);
++            }
++        }
++        try e.glue("glp_post_fold", &.{ x, try s.recv("moe"), prev[1], prev[2], tap, .{ .i = L } });
++    }
++
+     pub fn run(s: *Seg, layers: []const u32, head: bool) !void {
+         const e = s.e;
+         const n = e.n;
+@@ -337,6 +356,10 @@ pub const Seg = struct {
+             e.layer_ratio = e.cfg.compressRatio(L);
+             if (s.part == .decoder and i == 0) {
+                 // entered (forward._layers): the first block's attention site is the stash's
++            } else if (e.o.glp and i > 0) {
++                try s.glpPostFold(L);
++                if (e.cfg.isEngram(L)) try s.engram(L);
++                try s.site(L, "hc_attn", .site2);
+             } else if (i == 0 or e.cfg.isEngram(L)) {
+                 // the run's first block, or an Engram block: post alone, Engram, then a site collapsing with the pre
+                 if (i > 0) try s.postOnly(try e.streams());
+@@ -350,6 +373,10 @@ pub const Seg = struct {
+             // TF_DSV41_PF_OVERLAP: the partial went out a piece at a time behind its producer
+             if (!s.sent_attn) try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ n, D }), try s.recv("attn") });
+             s.sent_attn = false;
++            if (e.o.glp) {
++                s.pend = 0; // join any overlapped attn exchange pieces onto main before companion projection
++                try e.glue("glp_attn", &.{ try s.recv("attn"), .{ .i = L } });
++            }
+             if (e.marks) |m| try m.append(e.a, e.out.items.len); // its MoE part
+             try s.site(L, "hc_ffn", .boundary);
+             try s.moeBlock(L);
+diff --git a/zig/src/families/deepseek_v41/block_prefill_mhc.zig b/zig/src/families/deepseek_v41/block_prefill_mhc.zig
+index 75fc8321..efdcbefd 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_mhc.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_mhc.zig
+@@ -191,10 +191,24 @@ pub fn final(s: *Seg) !void {
+     const D: i64 = e.cfg.hidden;
+     const x = try e.streams();
+     const prev = try coefs(e, e.coef);
+-    const part = try e.buf("L.mhc.part", .{}, .f32, &.{ n, 4, 40, 32 });
+-    const c = try e.buf("L.mhc.c", .{}, .bf16, &.{ n, D });
+-    try s.siteTriton(x, x, try gathered(e, ""), prev, prev[0], null, part, c, null, 2, false);
+-    try s.finish(null, prev, try e.weight("norm", .{}, .f32, &.{D}), part, c, 0);
++    if (e.o.glp) {
++        try e.glue("glp_final", &.{
++            x,
++            try gathered(e, ""),
++            prev[1],
++            prev[2],
++            prev[0],
++            try e.weight("norm", .{}, .f32, &.{D}),
++            try e.buf("w.out", .{}, .bf16, &.{ n, D }),
++            .{ .f = E.dec(e.cfg.eps) },
++            .{ .i = e.cfg.layers },
++        });
++    } else {
++        const part = try e.buf("L.mhc.part", .{}, .f32, &.{ n, 4, 40, 32 });
++        const c = try e.buf("L.mhc.c", .{}, .bf16, &.{ n, D });
++        try s.siteTriton(x, x, try gathered(e, ""), prev, prev[0], null, part, c, null, 2, false);
++        try s.finish(null, prev, try e.weight("norm", .{}, .f32, &.{D}), part, c, 0);
++    }
+     // the head: the decode path's linear (prefill_mm.fast off), upstream's 128 rows a launch
+     const V: i64 = (try @import("partition.zig").share(e.cfg.vocab, e.o.rank, e.o.world)).len;
+     var a: i64 = 0;
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index e4c2e4fe..9b4474ac 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -342,6 +342,13 @@ pub const Model = struct {
+             m.f.opts.rope_rows = c + 2048;
+         }
+         try @import("serve_knobs_apply.zig").apply(&m.f, a, io, m.tcfg.rank);
++        if (world > 1) {
++            try @import("session_protocol.zig").agreePair(
++                &m.session.plan,
++                @intCast(m.f.opts.glp_fingerprint & 0x7FFF_FFFF),
++                @intCast((m.f.opts.glp_fingerprint >> 32) & 0x7FFF_FFFF),
++            );
++        }
+         try @import("cuda_format.zig").checkKnobs(&m.cfg, m.f.opts, (try l2pf_mod.settings(m.f.opts)).mode != .off, try ex_stacks.enabled(), try forms_inplace.enabled());
+         m.slots = try slots_mod.countFromEnv();
+         const pool_opts = try kvs.optionsFromEnv(@intCast(m.f.opts.limit), world);
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index ed8a9682..dba35def 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -84,6 +84,7 @@ pub const Forward = struct {
+     /// each block's traced streams (block.Options.trace) as SHA-256 hex by layer, for the last window
+     trace: ?*std.AutoArrayHashMapUnmanaged(u32, [64]u8) = null,
+     layer_hash: ?*@import("layer_hash.zig").Writer = null,
++    glp: ?*@import("glp.zig").State = null,
+     hash_slot: u32 = 0,
+     hash_phase: @import("layer_hash.zig").Phase = .decode,
+     /// the largest row bucket plan() sized the buffers for (a graphed window never has more rows)
+@@ -170,6 +171,7 @@ pub const Forward = struct {
+     }
+     pub fn deinitAfterDrain(f: *Forward) void {
+         if (f.layer_hash) |w| w.close();
++        if (f.glp) |g| g.close();
+         @import("construction.zig").deinit(f);
+         f.ids_stage.close() catch unreachable;
+         f.uploads.close() catch unreachable;
+@@ -361,6 +363,7 @@ pub const Forward = struct {
+         f.slot.pending = .{ .start = f.slot.pos, .n = @intCast(ids.len) };
+         f.runner.glue = .{ .ctx = f, .run = glueFn };
+         try f.runner.timedWindow(cs);
++        if (f.glp) |g| try g.flushCapture(f);
+         try f.gatedEnd();
+         if (stage_window) |p| try fwd_stage.downloadStageOutput(f, p, row, front_out);
+     }
+diff --git a/zig/src/families/deepseek_v41/forward_glue.zig b/zig/src/families/deepseek_v41/forward_glue.zig
+index 7270934a..01465694 100644
+--- a/zig/src/families/deepseek_v41/forward_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_glue.zig
+@@ -67,6 +67,15 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+     if (std.mem.eql(u8, step, "trace")) {
+         return @import("layer_hash_forward.zig").trace(f, r, c, f.hash_phase);
+     }
++    if (std.mem.eql(u8, step, "glp_post_fold")) {
++        return (f.glp orelse return error.GlueNotBuilt).gluePostFold(f, r, c);
++    }
++    if (std.mem.eql(u8, step, "glp_attn")) {
++        return (f.glp orelse return error.GlueNotBuilt).glueAttn(f, r, c);
++    }
++    if (std.mem.eql(u8, step, "glp_final")) {
++        return (f.glp orelse return error.GlueNotBuilt).glueFinal(f, r, c);
++    }
+     if (std.mem.startsWith(u8, step, "kx_")) return (f.kv orelse return error.GlueNotBuilt).glue(r, c, step);
+     const s = r.stream.handle;
+     const k = r.kernels.others(r.stream);
+diff --git a/zig/src/families/deepseek_v41/forward_graph.zig b/zig/src/families/deepseek_v41/forward_graph.zig
+index c6e25ff4..1417b786 100644
+--- a/zig/src/families/deepseek_v41/forward_graph.zig
++++ b/zig/src/families/deepseek_v41/forward_graph.zig
+@@ -50,7 +50,7 @@ pub fn graphState(f: *Forward) !?*Graphed {
+ pub fn graphedWindow(f: *Forward, ids: []const u32) !bool {
+     const g = (try f.graphState()) orelse return false;
+     // a traced window is never graphed, and its program is not the key's: never emitted or cached here
+-    if (f.opts.trace) return false;
++    if (f.opts.trace or (f.glp != null and f.glp.?.capture_dir != null)) return false;
+     const n: u32 = @intCast(ids.len);
+     const limit: u64 = @intCast(f.opts.limit);
+     if (n > g.rows_max or f.slot.pos + n > limit) return false;
+@@ -117,7 +117,7 @@ pub fn fingerprint(f: *const Forward, g: *const Graphed) u64 {
+         words[m + 1] = b.len;
+         m += 2;
+     }
+-    for ([_]?cuda.DeviceBuffer{ f.runner.scratch, f.send, f.gathered, g.statics.dev }) |b| if (b) |x| {
++    for ([_]?cuda.DeviceBuffer{ f.runner.scratch, f.send, f.gathered, g.statics.dev, if (f.glp) |st| st.dirs_dev else null }) |b| if (b) |x| {
+         if (m + 1 > words.len) break;
+         words[m] = x.ptr;
+         m += 1;
+diff --git a/zig/src/families/deepseek_v41/glp.zig b/zig/src/families/deepseek_v41/glp.zig
+new file mode 100644
+index 00000000..ecb960d4
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/glp.zig
+@@ -0,0 +1,749 @@
++//! GLP spec_version 3 projective steering (hc_fold_pre_engram + companion o_proj writer) and opt-in post-fold capture.
++
++const std = @import("std");
++const quiet = @import("builtin").is_test;
++const cuda = @import("cuda");
++const calls = @import("block_calls.zig");
++const run = @import("run.zig");
++const Forward = @import("forward.zig").Forward;
++const Allocator = std.mem.Allocator;
++
++pub const hook_name = "hc_fold_pre_engram";
++
++pub const Error = error{
++    GlpBadMagic,
++    GlpBadGgufVersion,
++    GlpTruncated,
++    GlpUnsupportedValueType,
++    GlpBadAlignment,
++    GlpBadTensorType,
++    GlpMissingMode,
++    GlpBadMode,
++    GlpBadHook,
++    GlpBadDerivedAt,
++    GlpBadSpecVersion,
++    GlpUnsupportedRank,
++    GlpUnsupportedScales,
++    GlpBadAlpha,
++    GlpMalformedName,
++    GlpDirectionZero,
++    GlpLayerOutOfBounds,
++    GlpBadWidth,
++    GlpNonFiniteVector,
++    GlpZeroVector,
++    GlpNonUnitVector,
++    GlpContentShaMismatch,
++    GlpNoDirections,
++    GlpLayerListMismatch,
++    GlpDuplicateLayer,
++    GlpTooManyLayers,
++    BadGlue,
++    NoGlpKernel,
++};
++
++pub const Loaded = struct {
++    /// Flattened [layers * width] f32 unit directions; zero rows for unsteered layers.
++    table: []f32,
++    present: [64]bool = @splat(false),
++    count: u32 = 0,
++    min_layer: u32 = 0,
++    max_layer: u32 = 0,
++    alpha_default: f32 = 1.0,
++    sha31: u32 = 0,
++
++    pub fn deinit(l: *Loaded, gpa: Allocator) void {
++        gpa.free(l.table);
++    }
++};
++
++pub fn alphaBits31(alpha: f32) u32 {
++    // Normalize -0.0f to +0.0f so +0.0 and -0.0 share one fingerprint.
++    const clean: f32 = if (alpha == 0.0) 0.0 else alpha;
++    const bits: u32 = @bitCast(clean);
++    // Fold bit 31 into bit 30 XOR so negative and positive alphas remain distinct in 31-bit agreePair words.
++    return (bits & 0x7FFF_FFFF) ^ ((bits >> 31) << 30);
++}
++
++pub fn makeFingerprint(sha31: u32, alpha: f32) u64 {
++    if (sha31 == 0) return 0;
++    return (@as(u64, alphaBits31(alpha)) << 32) | @as(u64, sha31 & 0x7FFF_FFFF);
++}
++
++pub fn envActive(glp_raw: ?[]const u8, cap_raw: ?[]const u8) bool {
++    if (glp_raw) |s| if (std.mem.trim(u8, s, " \t\r\n").len > 0) return true;
++    if (cap_raw) |s| if (std.mem.trim(u8, s, " \t\r\n").len > 0) return true;
++    return false;
++}
++
++const Reader = struct {
++    data: []const u8,
++    off: usize = 0,
++
++    fn take(r: *Reader, n: usize) Error![]const u8 {
++        if (n > r.data.len - r.off) return error.GlpTruncated;
++        const s = r.data[r.off .. r.off + n];
++        r.off += n;
++        return s;
++    }
++
++    fn int(r: *Reader, comptime T: type) Error!T {
++        const b = try r.take(@sizeOf(T));
++        return std.mem.readInt(T, b[0..@sizeOf(T)], .little);
++    }
++
++    fn f32le(r: *Reader) Error!f32 {
++        return @bitCast(try r.int(u32));
++    }
++
++    fn f64le(r: *Reader) Error!f64 {
++        return @bitCast(try r.int(u64));
++    }
++
++    fn str(r: *Reader) Error![]const u8 {
++        const n_u64 = try r.int(u64);
++        const n = std.math.cast(usize, n_u64) orelse return error.GlpTruncated;
++        return r.take(n);
++    }
++};
++
++fn scalarSize(vtype: u32) Error!usize {
++    return switch (vtype) {
++        0, 1, 7 => 1,
++        2, 3 => 2,
++        4, 5, 6 => 4,
++        10, 11, 12 => 8,
++        else => error.GlpUnsupportedValueType,
++    };
++}
++
++const MetaVal = union(enum) {
++    str: []const u8,
++    i: i64,
++    f: f64,
++    arr,
++};
++
++fn readScalar(r: *Reader, vtype: u32) Error!MetaVal {
++    return switch (vtype) {
++        0 => .{ .i = try r.int(u8) },
++        1 => .{ .i = try r.int(i8) },
++        2 => .{ .i = try r.int(u16) },
++        3 => .{ .i = try r.int(i16) },
++        4 => .{ .i = try r.int(u32) },
++        5 => .{ .i = try r.int(i32) },
++        6 => .{ .f = try r.f32le() },
++        7 => .{ .i = if ((try r.int(u8)) != 0) 1 else 0 },
++        8 => .{ .str = try r.str() },
++        10 => .{ .i = std.math.cast(i64, try r.int(u64)) orelse return error.GlpTruncated },
++        11 => .{ .i = try r.int(i64) },
++        12 => .{ .f = try r.f64le() },
++        else => error.GlpUnsupportedValueType,
++    };
++}
++
++fn metaInt(map: *const std.StringHashMapUnmanaged(MetaVal), key: []const u8, default: i64) Error!i64 {
++    const v = map.get(key) orelse return default;
++    return switch (v) {
++        .i => |x| x,
++        .f => |x| if (std.math.isFinite(x)) @intFromFloat(x) else error.GlpBadSpecVersion,
++        .str => |s| blk: {
++            const trimmed = std.mem.trim(u8, s, " \t\r\n");
++            if (trimmed.len == 0) break :blk default;
++            break :blk std.fmt.parseInt(i64, trimmed, 10) catch return error.GlpBadSpecVersion;
++        },
++        .arr => error.GlpUnsupportedValueType,
++    };
++}
++
++fn metaFloat(map: *const std.StringHashMapUnmanaged(MetaVal), key: []const u8, default: f64) Error!f64 {
++    const v = map.get(key) orelse return default;
++    return switch (v) {
++        .f => |x| x,
++        .i => |x| @floatFromInt(x),
++        .str => |s| std.fmt.parseFloat(f64, std.mem.trim(u8, s, " \t\r\n")) catch return error.GlpBadAlpha,
++        .arr => error.GlpBadAlpha,
++    };
++}
++
++const TensorInfo = struct {
++    name: []const u8,
++    elems: usize,
++    ttype: u32,
++    offset: usize,
++};
++
++fn parseDirectionName(name: []const u8) Error!?struct { idx: u32, rank_j: u32 } {
++    if (!std.mem.startsWith(u8, name, "direction.")) return null;
++    const rest = name["direction.".len..];
++    if (rest.len == 0) return error.GlpMalformedName;
++    if (std.mem.indexOfScalar(u8, rest, '.')) |dot| {
++        const a = rest[0..dot];
++        const b = rest[dot + 1 ..];
++        if (a.len == 0 or b.len == 0 or std.mem.indexOfScalar(u8, b, '.') != null) return error.GlpMalformedName;
++        const idx = std.fmt.parseInt(u32, a, 10) catch return error.GlpMalformedName;
++        const j = std.fmt.parseInt(u32, b, 10) catch return error.GlpMalformedName;
++        return .{ .idx = idx, .rank_j = j };
++    }
++    const idx = std.fmt.parseInt(u32, rest, 10) catch return error.GlpMalformedName;
++    return .{ .idx = idx, .rank_j = 0 };
++}
++
++/// Fail-closed GLP v3 GGUF parser and validator matching weightless / x00byte#1 contract.
++pub fn parseBytes(gpa: Allocator, raw: []const u8, layers: u32, width: u32) (Error || Allocator.Error)!Loaded {
++    if (layers < 3 or layers > 64) return error.GlpTooManyLayers;
++    var r: Reader = .{ .data = raw };
++    const magic = try r.take(4);
++    if (!std.mem.eql(u8, magic, "GGUF")) return error.GlpBadMagic;
++    const ver = try r.int(u32);
++    if (ver != 3) return error.GlpBadGgufVersion;
++    const n_tensors = std.math.cast(usize, try r.int(u64)) orelse return error.GlpTruncated;
++    const n_kv = std.math.cast(usize, try r.int(u64)) orelse return error.GlpTruncated;
++
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++
++    var meta: std.StringHashMapUnmanaged(MetaVal) = .empty;
++    for (0..n_kv) |_| {
++        const key = try r.str();
++        const vtype = try r.int(u32);
++        if (vtype == 9) {
++            const etype = try r.int(u32);
++            const cnt = std.math.cast(usize, try r.int(u64)) orelse return error.GlpTruncated;
++            if (etype == 8) {
++                for (0..cnt) |_| _ = try r.str();
++            } else {
++                const esz = try scalarSize(etype);
++                const total = std.math.mul(usize, esz, cnt) catch return error.GlpTruncated;
++                _ = try r.take(total);
++            }
++            try meta.put(a, key, .arr);
++        } else {
++            const val = try readScalar(&r, vtype);
++            try meta.put(a, key, val);
++        }
++    }
++
++    const infos = try a.alloc(TensorInfo, n_tensors);
++    for (infos) |*info| {
++        const name = try r.str();
++        const nd = try r.int(u32);
++        var elems: usize = 1;
++        for (0..nd) |_| {
++            const d = std.math.cast(usize, try r.int(u64)) orelse return error.GlpTruncated;
++            elems = std.math.mul(usize, elems, d) catch return error.GlpTruncated;
++        }
++        const ttype = try r.int(u32);
++        const toff = std.math.cast(usize, try r.int(u64)) orelse return error.GlpTruncated;
++        info.* = .{ .name = name, .elems = elems, .ttype = ttype, .offset = toff };
++    }
++
++    const align_i = try metaInt(&meta, "general.alignment", 32);
++    if (align_i <= 0 or align_i > 4096) return error.GlpBadAlignment;
++    const align_u: usize = @intCast(align_i);
++    const data_base = ((r.off + align_u - 1) / align_u) * align_u;
++    if (data_base > raw.len) return error.GlpTruncated;
++
++    // Semantic contract checks (fail-closed)
++    const mode_v = meta.get("glp.mode") orelse return error.GlpMissingMode;
++    if (mode_v != .str or !std.mem.eql(u8, mode_v.str, "project")) return error.GlpBadMode;
++
++    const hook_v = meta.get("glp.hook_point") orelse return error.GlpBadHook;
++    if (hook_v != .str or !std.mem.eql(u8, hook_v.str, hook_name)) return error.GlpBadHook;
++
++    if (meta.get("glp.derived_at")) |dv| {
++        if (dv != .str or !std.mem.eql(u8, dv.str, hook_name)) return error.GlpBadDerivedAt;
++    }
++
++    if ((try metaInt(&meta, "glp.spec_version", 1)) != 3) return error.GlpBadSpecVersion;
++    if ((try metaInt(&meta, "glp.rank", 1)) != 1) return error.GlpUnsupportedRank;
++    if (meta.contains("glp.dir_scales") or meta.contains("glp.layer_scales")) return error.GlpUnsupportedScales;
++
++    const alpha_f64 = try metaFloat(&meta, "glp.alpha_default", 1.0);
++    if (!std.math.isFinite(alpha_f64)) return error.GlpBadAlpha;
++    const alpha_f32: f32 = @floatCast(alpha_f64);
++    if (!std.math.isFinite(alpha_f32)) return error.GlpBadAlpha;
++
++    const total_floats = @as(usize, layers) * @as(usize, width);
++    const table = try gpa.alloc(f32, total_floats);
++    errdefer gpa.free(table);
++    @memset(table, 0.0);
++
++    var present: [64]bool = @splat(false);
++    var count: u32 = 0;
++    var min_l: u32 = layers;
++    var max_l: u32 = 0;
++
++    for (infos) |info| {
++        if (info.ttype != 0) return error.GlpBadTensorType;
++        const bytes_need = std.math.mul(usize, info.elems, 4) catch return error.GlpTruncated;
++        if (info.offset > raw.len - data_base or bytes_need > raw.len - data_base - info.offset) return error.GlpTruncated;
++
++        const parsed = (try parseDirectionName(info.name)) orelse continue;
++        if (parsed.idx < 1) return error.GlpDirectionZero;
++        if (parsed.rank_j != 0) return error.GlpUnsupportedRank;
++        if (parsed.idx >= layers) return error.GlpLayerOutOfBounds;
++        if (info.elems != @as(usize, width)) return error.GlpBadWidth;
++        if (present[parsed.idx]) return error.GlpDuplicateLayer;
++
++        const slice = raw[data_base + info.offset ..][0..bytes_need];
++        var sq_sum: f64 = 0.0;
++        for (0..@as(usize, width)) |j| {
++            const bits = std.mem.readInt(u32, slice[4 * j ..][0..4], .little);
++            const v: f32 = @bitCast(bits);
++            if (!std.math.isFinite(v)) return error.GlpNonFiniteVector;
++            const vf: f64 = v;
++            sq_sum += vf * vf;
++        }
++        const norm = @sqrt(sq_sum);
++        if (!std.math.isFinite(norm) or norm <= 0.0) return error.GlpZeroVector;
++        if (@abs(norm - 1.0) > 1e-3) return error.GlpNonUnitVector;
++
++        const dst = table[@as(usize, parsed.idx) * @as(usize, width) ..][0..@as(usize, width)];
++        for (0..@as(usize, width)) |j| {
++            const bits = std.mem.readInt(u32, slice[4 * j ..][0..4], .little);
++            dst[j] = @bitCast(bits);
++        }
++        present[parsed.idx] = true;
++        count += 1;
++        min_l = @min(min_l, parsed.idx);
++        max_l = @max(max_l, parsed.idx);
++    }
++
++    if (count == 0) return error.GlpNoDirections;
++
++    if (meta.get("glp.layer_ids_zero_based")) |decl_v| {
++        if (decl_v != .str) return error.GlpLayerListMismatch;
++        var decl_present: [64]bool = @splat(false);
++        var decl_count: u32 = 0;
++        var it = std.mem.splitScalar(u8, decl_v.str, ',');
++        while (it.next()) |tok| {
++            const t = std.mem.trim(u8, tok, " \t\r\n");
++            if (t.len == 0) continue;
++            const idx = std.fmt.parseInt(u32, t, 10) catch return error.GlpLayerListMismatch;
++            if (idx >= 64 or decl_present[idx]) return error.GlpLayerListMismatch;
++            decl_present[idx] = true;
++            decl_count += 1;
++        }
++        if (decl_count > 0) {
++            for (0..64) |i| if (decl_present[i] != present[i]) return error.GlpLayerListMismatch;
++        }
++    }
++
++    if (meta.get("glp.content_sha256")) |csha_v| {
++        if (csha_v != .str) return error.GlpContentShaMismatch;
++        const want_hex = std.mem.trim(u8, csha_v.str, " \t\r\n");
++        if (want_hex.len > 0) {
++            var h = std.crypto.hash.sha2.Sha256.init(.{});
++            for (0..@as(usize, layers)) |L| {
++                if (!present[L]) continue;
++                const row = table[L * @as(usize, width) ..][0..@as(usize, width)];
++                h.update(std.mem.sliceAsBytes(row));
++            }
++            var cdig: [32]u8 = undefined;
++            h.final(&cdig);
++            const got_hex = std.fmt.bytesToHex(cdig, .lower);
++            if (want_hex.len != 64 or !std.ascii.eqlIgnoreCase(&got_hex, want_hex)) return error.GlpContentShaMismatch;
++        }
++    }
++
++    var digest: [32]u8 = undefined;
++    std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
++    var sha31 = std.mem.readInt(u32, digest[0..4], .little) & 0x7FFF_FFFF;
++    if (sha31 == 0) sha31 = 1;
++
++    return .{
++        .table = table,
++        .present = present,
++        .count = count,
++        .min_layer = min_l,
++        .max_layer = max_l,
++        .alpha_default = alpha_f32,
++        .sha31 = sha31,
++    };
++}
++
++pub const State = struct {
++    gpa: Allocator,
++    io: std.Io,
++    layers: u32,
++    width: u32,
++    alpha: f32 = 0.0,
++    present: [64]bool = @splat(false),
++    dirs_dev: ?cuda.DeviceBuffer = null,
++    capture_dir: ?[]u8 = null,
++    capture_dev: ?cuda.DeviceBuffer = null,
++    capture_seq: u64 = 0,
++
++    pub fn close(s: *State) void {
++        if (s.dirs_dev) |*b| b.free();
++        if (s.capture_dev) |*b| b.free();
++        if (s.capture_dir) |d| s.gpa.free(d);
++        s.gpa.destroy(s);
++    }
++
++    pub fn dirPtr(s: *const State, idx: u32) u64 {
++        if (idx >= s.layers or !s.present[idx]) return 0;
++        const b = s.dirs_dev orelse return 0;
++        return b.ptr + @as(u64, idx) * @as(u64, s.width) * 4;
++    }
++
++    pub fn capturePtr(s: *const State, idx: u32) u64 {
++        if (idx >= s.layers) return 0;
++        const b = s.capture_dev orelse return 0;
++        return b.ptr + @as(u64, idx) * @as(u64, s.width) * 4;
++    }
++
++    /// Writes `<capture_dir>/sample_<seq:06d>.f32` ([layers, width] f32) and appends `<capture_dir>/index.jsonl` on rank 0.
++    pub fn flushCapture(s: *State, f: *Forward) !void {
++        const dir = s.capture_dir orelse return;
++        const dev = s.capture_dev orelse return;
++        const p = f.slot.pending orelse return;
++        if (p.n == 0) return;
++        const nbytes = @as(usize, s.layers) * @as(usize, s.width) * 4;
++        const host = try s.gpa.alloc(u8, nbytes);
++        defer s.gpa.free(host);
++        try f.runner.stream.synchronize();
++        try cuda.DeviceBuffer.download(.{ .d = f.runner.d, .ptr = dev.ptr, .len = nbytes }, 0, host);
++        const seq = s.capture_seq;
++        s.capture_seq += 1;
++        const fname = try std.fmt.allocPrint(s.gpa, "{s}/sample_{d:0>6}.f32", .{ dir, seq });
++        defer s.gpa.free(fname);
++        try std.Io.Dir.cwd().writeFile(s.io, .{ .sub_path = fname, .data = host });
++        const meta_line = try std.fmt.allocPrint(s.gpa, "{{\"seq\":{d},\"start\":{d},\"rows\":{d},\"token0\":{d}}}\n", .{
++            seq,
++            p.start,
++            p.n,
++            if (f.ids.len > 0) f.ids[0] else 0,
++        });
++        defer s.gpa.free(meta_line);
++        const idx_path = try std.fmt.allocPrint(s.gpa, "{s}/index.jsonl", .{dir});
++        defer s.gpa.free(idx_path);
++        const idx_file = try std.Io.Dir.cwd().createFile(s.io, idx_path, .{ .truncate = false });
++        defer idx_file.close(s.io);
++        const st = try idx_file.stat(s.io);
++        try idx_file.writePositionalAll(s.io, meta_line, st.size);
++    }
++
++    /// glue.glp_post_fold: [streams, recv_moe, post, comb, tap, L].
++    pub fn gluePostFold(s: *const State, f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
++        _ = f;
++        if (c.args.len != 6) return error.BadGlue;
++        const x = c.args[0].arg.t;
++        const g = c.args[1].arg.t;
++        const post = c.args[2].arg.t;
++        const comb = c.args[3].arg.t;
++        const tap = c.args[4].arg.t;
++        const L: u32 = @intCast(c.args[5].arg.i);
++        if (L < 1 or x.shape.len != 2 or g.shape.len != 3) return error.BadGlue;
++        const world: usize = @intCast(g.shape[0]);
++        const rows: usize = @intCast(x.shape[0]);
++        const D: usize = @intCast(g.shape[2]);
++        if (@as(usize, @intCast(g.shape[1])) != rows or @as(usize, @intCast(x.shape[1])) != 4 * D) return error.BadGlue;
++        const fold_idx: u32 = L - 1;
++        const dir_ptr: u64 = if (s.alpha != 0.0) s.dirPtr(fold_idx) else 0;
++        const cap_ptr: u64 = s.capturePtr(fold_idx);
++        const tap_ptr: u64 = try r.tensorAddr(tap);
++        const tap_stride: usize = if (tap_ptr != 0 and tap.stride.len >= 1) @intCast(tap.stride[0]) else 0;
++        const x_ptr = try r.tensorAddr(x);
++        return r.kernels.others(r.stream).glpPostFold(
++            x_ptr,
++            @intCast(x.stride[0]),
++            x_ptr,
++            try r.tensorAddr(g),
++            @intCast(g.stride[0]),
++            world,
++            try r.tensorAddr(post),
++            try r.tensorAddr(comb),
++            dir_ptr,
++            if (dir_ptr != 0) s.alpha else 0.0,
++            tap_ptr,
++            tap_stride,
++            cap_ptr,
++            rows,
++            D,
++        );
++    }
++
++    /// glue.glp_attn: [recv_attn, L].
++    pub fn glueAttn(s: *const State, f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
++        _ = f;
++        if (c.args.len != 2) return error.BadGlue;
++        const recv = c.args[0].arg.t;
++        const L: u32 = @intCast(c.args[1].arg.i);
++        if (recv.shape.len != 3) return error.BadGlue;
++        const dir_ptr: u64 = if (s.alpha != 0.0) s.dirPtr(L) else 0;
++        // Zero alpha or unsteered layer (e.g. L=0): exact zero-launch no-op; hc_ffn sums recv[0..world-1] untouched.
++        if (dir_ptr == 0) return;
++        const world: usize = @intCast(recv.shape[0]);
++        const rows: usize = @intCast(recv.shape[1]);
++        const D: usize = @intCast(recv.shape[2]);
++        return r.kernels.others(r.stream).glpAttn(
++            try r.tensorAddr(recv),
++            @intCast(recv.stride[0]),
++            world,
++            dir_ptr,
++            s.alpha,
++            rows,
++            D,
++        );
++    }
++
++    /// glue.glp_final: [streams, recv_moe, post, comb, pre, norm, w_out, eps, layers].
++    pub fn glueFinal(s: *const State, f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
++        _ = f;
++        if (c.args.len != 9) return error.BadGlue;
++        const x = c.args[0].arg.t;
++        const g = c.args[1].arg.t;
++        const post = c.args[2].arg.t;
++        const comb = c.args[3].arg.t;
++        const pre = c.args[4].arg.t;
++        const nw = c.args[5].arg.t;
++        const w_out = c.args[6].arg.t;
++        const eps: f32 = @floatCast(c.args[7].arg.f);
++        const L: u32 = @intCast(c.args[8].arg.i);
++        if (L < 1 or x.shape.len != 2 or g.shape.len != 3 or w_out.shape.len != 2) return error.BadGlue;
++        const world: usize = @intCast(g.shape[0]);
++        const rows: usize = @intCast(x.shape[0]);
++        const D: usize = @intCast(g.shape[2]);
++        if (@as(usize, @intCast(g.shape[1])) != rows or @as(usize, @intCast(x.shape[1])) != 4 * D) return error.BadGlue;
++        const fold_idx: u32 = L - 1;
++        const dir_ptr: u64 = if (s.alpha != 0.0) s.dirPtr(fold_idx) else 0;
++        const cap_ptr: u64 = s.capturePtr(fold_idx);
++        const x_ptr = try r.tensorAddr(x);
++        return r.kernels.others(r.stream).glpFinal(
++            x_ptr,
++            @intCast(x.stride[0]),
++            x_ptr,
++            try r.tensorAddr(g),
++            @intCast(g.stride[0]),
++            world,
++            try r.tensorAddr(post),
++            try r.tensorAddr(comb),
++            try r.tensorAddr(pre),
++            try r.tensorAddr(nw),
++            nw.dt == .bf16,
++            try r.tensorAddr(w_out),
++            dir_ptr,
++            if (dir_ptr != 0) s.alpha else 0.0,
++            cap_ptr,
++            eps,
++            rows,
++            D,
++        );
++    }
++};
++
++pub fn attach(f: *Forward, io: std.Io, glp_raw: ?[]const u8, alpha_raw: ?[]const u8, cap_raw: ?[]const u8, rank: u32) !void {
++    if (f.glp != null) return;
++    const glp_path = try @import("sys").environment.path("TF_DSV41_GLP", glp_raw);
++    const cap_path = try @import("sys").environment.path("TF_DSV41_GLP_CAPTURE_DIR", cap_raw);
++    if (glp_path == null and cap_path == null) return;
++
++    const st = try f.gpa.create(State);
++    st.* = .{
++        .gpa = f.gpa,
++        .io = io,
++        .layers = f.cfg.layers,
++        .width = f.cfg.hidden,
++    };
++    errdefer st.close();
++
++    if (glp_path) |path| {
++        const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, f.gpa, .limited(1 << 26));
++        defer f.gpa.free(raw);
++        var loaded = try parseBytes(f.gpa, raw, f.cfg.layers, f.cfg.hidden);
++        defer loaded.deinit(f.gpa);
++
++        var alpha = loaded.alpha_default;
++        if (alpha_raw) |ar| {
++            const trimmed = std.mem.trim(u8, ar, " \t\r\n");
++            if (trimmed.len > 0) {
++                alpha = std.fmt.parseFloat(f32, trimmed) catch return error.GlpBadAlpha;
++                if (!std.math.isFinite(alpha)) return error.GlpBadAlpha;
++            }
++        }
++        st.alpha = alpha;
++        st.present = loaded.present;
++        const dev = try cuda.DeviceBuffer.alloc(f.runner.d, loaded.table.len * 4);
++        st.dirs_dev = dev;
++        try f.upload(dev.ptr, std.mem.sliceAsBytes(loaded.table));
++        f.opts.glp_fingerprint = makeFingerprint(loaded.sha31, alpha);
++        if (!quiet and rank == 0) {
++            std.log.scoped(.dsv41).info("GLP v3 steering (weightless, mode=project, hook={s}): {s}, {d} layers {d}..{d}, alpha {d:.4}", .{
++                hook_name,
++                path,
++                loaded.count,
++                loaded.min_layer,
++                loaded.max_layer,
++                alpha,
++            });
++        }
++    }
++
++    if (cap_path) |cp| {
++        if (rank == 0) {
++            std.Io.Dir.cwd().createDirPath(io, cp) catch {};
++            st.capture_dir = try f.gpa.dupe(u8, cp);
++            const cdev = try cuda.DeviceBuffer.alloc(f.runner.d, @as(usize, f.cfg.layers) * @as(usize, f.cfg.hidden) * 4);
++            try cdev.fill8(0, null);
++            st.capture_dev = cdev;
++            if (!quiet) std.log.scoped(.dsv41).info("GLP v3 post-fold activation capture armed on rank 0 -> {s}", .{cp});
++        }
++    }
++
++    f.glp = st;
++    f.opts.glp = true;
++}
++
++// -- Unit tests -------------------------------------------------------------------------------------------------------
++
++fn appendGgufStr(buf: *std.ArrayList(u8), a: Allocator, s: []const u8) !void {
++    var len_b: [8]u8 = undefined;
++    std.mem.writeInt(u64, &len_b, s.len, .little);
++    try buf.appendSlice(a, &len_b);
++    try buf.appendSlice(a, s);
++}
++
++fn buildTestGguf(
++    a: Allocator,
++    spec_ver: u32,
++    mode: ?[]const u8,
++    hook: []const u8,
++    derived_at: ?[]const u8,
++    rank: u32,
++    alpha: f32,
++    layer_csv: ?[]const u8,
++    dir_scales: ?[]const u8,
++    tensor_layers: []const u32,
++    add_rank2: bool,
++    width: usize,
++) ![]u8 {
++    var out: std.ArrayList(u8) = .empty;
++    var kv_count: u64 = 4; // spec_version, hook_point, rank, alpha_default
++    if (mode != null) kv_count += 1;
++    if (derived_at != null) kv_count += 1;
++    if (layer_csv != null) kv_count += 1;
++    if (dir_scales != null) kv_count += 1;
++
++    const n_tensors: u64 = tensor_layers.len + @as(u64, @intFromBool(add_rank2));
++    try out.appendSlice(a, "GGUF");
++    var hdr: [20]u8 = undefined;
++    std.mem.writeInt(u32, hdr[0..4], 3, .little);
++    std.mem.writeInt(u64, hdr[4..12], n_tensors, .little);
++    std.mem.writeInt(u64, hdr[12..20], kv_count, .little);
++    try out.appendSlice(a, &hdr);
++
++    const putU32 = struct {
++        fn go(b: *std.ArrayList(u8), al: Allocator, k: []const u8, v: u32) !void {
++            try appendGgufStr(b, al, k);
++            var tb: [8]u8 = undefined;
++            std.mem.writeInt(u32, tb[0..4], 4, .little);
++            std.mem.writeInt(u32, tb[4..8], v, .little);
++            try b.appendSlice(al, &tb);
++        }
++    }.go;
++    const putF32 = struct {
++        fn go(b: *std.ArrayList(u8), al: Allocator, k: []const u8, v: f32) !void {
++            try appendGgufStr(b, al, k);
++            var tb: [8]u8 = undefined;
++            std.mem.writeInt(u32, tb[0..4], 6, .little);
++            std.mem.writeInt(u32, tb[4..8], @bitCast(v), .little);
++            try b.appendSlice(al, &tb);
++        }
++    }.go;
++    const putStr = struct {
++        fn go(b: *std.ArrayList(u8), al: Allocator, k: []const u8, v: []const u8) !void {
++            try appendGgufStr(b, al, k);
++            var tb: [4]u8 = undefined;
++            std.mem.writeInt(u32, &tb, 8, .little);
++            try b.appendSlice(al, &tb);
++            try appendGgufStr(b, al, v);
++        }
++    }.go;
++
++    try putU32(&out, a, "glp.spec_version", spec_ver);
++    if (mode) |m| try putStr(&out, a, "glp.mode", m);
++    try putStr(&out, a, "glp.hook_point", hook);
++    if (derived_at) |da| try putStr(&out, a, "glp.derived_at", da);
++    try putU32(&out, a, "glp.rank", rank);
++    try putF32(&out, a, "glp.alpha_default", alpha);
++    if (layer_csv) |csv| try putStr(&out, a, "glp.layer_ids_zero_based", csv);
++    if (dir_scales) |ds| try putStr(&out, a, "glp.dir_scales", ds);
++
++    var toff: u64 = 0;
++    for (tensor_layers) |L| {
++        const name = try std.fmt.allocPrint(a, "direction.{d}", .{L});
++        defer a.free(name);
++        try appendGgufStr(&out, a, name);
++        var info: [24]u8 = undefined;
++        std.mem.writeInt(u32, info[0..4], 1, .little);
++        std.mem.writeInt(u64, info[4..12], width, .little);
++        std.mem.writeInt(u32, info[12..16], 0, .little);
++        std.mem.writeInt(u64, info[16..24], toff, .little);
++        try out.appendSlice(a, &info);
++        toff += @as(u64, width) * 4;
++    }
++    if (add_rank2) {
++        try appendGgufStr(&out, a, "direction.1.1");
++        var info: [24]u8 = undefined;
++        std.mem.writeInt(u32, info[0..4], 1, .little);
++        std.mem.writeInt(u64, info[4..12], width, .little);
++        std.mem.writeInt(u32, info[12..16], 0, .little);
++        std.mem.writeInt(u64, info[16..24], toff, .little);
++        try out.appendSlice(a, &info);
++        toff += @as(u64, width) * 4;
++    }
++
++    const pad = (32 - (out.items.len % 32)) % 32;
++    try out.appendNTimes(a, 0, pad);
++    const elem_val: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(width)));
++    var elem_b: [4]u8 = undefined;
++    std.mem.writeInt(u32, &elem_b, @bitCast(elem_val), .little);
++    for (0..n_tensors * width) |_| try out.appendSlice(a, &elem_b);
++    return out.toOwnedSlice(a);
++}
++
++test "glp: accepts valid rank-1 v3 GGUF (including direction.39), checks unit norm, and refuses incompatible sidecars" {
++    const a = std.testing.allocator;
++    const ok_raw = try buildTestGguf(a, 3, "project", hook_name, hook_name, 1, 2.5, "1,11,39", null, &.{ 1, 11, 39 }, false, 16);
++    defer a.free(ok_raw);
++    var got = try parseBytes(a, ok_raw, 40, 16);
++    defer got.deinit(a);
++    try std.testing.expectEqual(@as(u32, 3), got.count);
++    try std.testing.expectEqual(@as(u32, 1), got.min_layer);
++    try std.testing.expectEqual(@as(u32, 39), got.max_layer);
++    try std.testing.expectApproxEqAbs(@as(f32, 2.5), got.alpha_default, 1e-6);
++    try std.testing.expectApproxEqAbs(@as(f32, 0.25), got.table[11 * 16 + 0], 1e-6);
++    try std.testing.expect(makeFingerprint(got.sha31, 1.0) != makeFingerprint(got.sha31, 2.5));
++
++    // spec_version 2 refused
++    const v2 = try buildTestGguf(a, 2, "project", hook_name, null, 1, 1.0, null, null, &.{1}, false, 16);
++    defer a.free(v2);
++    try std.testing.expectError(error.GlpBadSpecVersion, parseBytes(a, v2, 40, 16));
++
++    // wrong hook refused
++    const bad_hook = try buildTestGguf(a, 3, "project", "residual_stream_post_layer", null, 1, 1.0, null, null, &.{1}, false, 16);
++    defer a.free(bad_hook);
++    try std.testing.expectError(error.GlpBadHook, parseBytes(a, bad_hook, 40, 16));
++
++    // direction.0 and direction.40 refused (layers=40 -> valid range 1..39)
++    const l0 = try buildTestGguf(a, 3, "project", hook_name, null, 1, 1.0, null, null, &.{0}, false, 16);
++    defer a.free(l0);
++    try std.testing.expectError(error.GlpDirectionZero, parseBytes(a, l0, 40, 16));
++
++    const l40 = try buildTestGguf(a, 3, "project", hook_name, null, 1, 1.0, null, null, &.{40}, false, 16);
++    defer a.free(l40);
++    try std.testing.expectError(error.GlpLayerOutOfBounds, parseBytes(a, l40, 40, 16));
++
++    // non-unit direction refused (not silently renormalized)
++    const non_unit = try a.dupe(u8, ok_raw);
++    defer a.free(non_unit);
++    std.mem.writeInt(u32, non_unit[non_unit.len - 4 ..][0..4], @bitCast(@as(f32, 3.0)), .little);
++    try std.testing.expectError(error.GlpNonUnitVector, parseBytes(a, non_unit, 40, 16));
++
++    // rank-2 tensor refused
++    const r2 = try buildTestGguf(a, 3, "project", hook_name, null, 1, 1.0, null, null, &.{1}, true, 16);
++    defer a.free(r2);
++    try std.testing.expectError(error.GlpUnsupportedRank, parseBytes(a, r2, 40, 16));
++}
+diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+index 19fa7866..929cbac2 100644
+--- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+@@ -244,6 +244,73 @@ pub fn imageMerge(o: Ops, pi: u64, pt: u64, map: u64, n: usize, D: usize, out: u
+     try o.go(f, .{ n, 1, 1 }, 256, 0, null, &a);
+ }
+ 
++/// Fused mHC post-only + GLP v3 fold projection + optional DSpark tap + optional row-0 capture (0076).
++pub fn glpPostFold(o: Ops, x_in: u64, xs: usize, x_out: u64, g: u64, gr: usize, world: usize, post: u64, comb: u64, dir: u64, alpha: f32, tap: u64, ts: usize, capture_row0: u64, rows: usize, D: usize) !void {
++    const f = o.f.glp_post_fold orelse return error.NoGlpKernel;
++    if (rows == 0) return;
++    if (world == 0 or (D & 7) != 0 or D > 5120) return error.Shape;
++    var a: cuda.Args = .{};
++    a.add(x_in);
++    a.add(@as(i64, @intCast(xs)));
++    a.add(x_out);
++    a.add(g);
++    a.add(@as(i64, @intCast(gr)));
++    a.add(@as(c_int, @intCast(world)));
++    a.add(post);
++    a.add(comb);
++    a.add(dir);
++    a.add(alpha);
++    a.add(tap);
++    a.add(@as(i64, @intCast(ts)));
++    a.add(capture_row0);
++    a.add(@as(c_int, @intCast(rows)));
++    a.add(@as(c_int, @intCast(D)));
++    try o.go(f, .{ rows, 1, 1 }, 640, 0, null, &a);
++}
++
++/// GLP v3 companion o_proj writer projection after TP allGather (0076).
++pub fn glpAttn(o: Ops, recv: u64, gr: usize, world: usize, dir: u64, alpha: f32, rows: usize, D: usize) !void {
++    const f = o.f.glp_attn orelse return error.NoGlpKernel;
++    if (rows == 0) return;
++    if (world == 0 or (D & 7) != 0 or D > 5120) return error.Shape;
++    var a: cuda.Args = .{};
++    a.add(recv);
++    a.add(@as(i64, @intCast(gr)));
++    a.add(@as(c_int, @intCast(world)));
++    a.add(dir);
++    a.add(alpha);
++    a.add(@as(c_int, @intCast(rows)));
++    a.add(@as(c_int, @intCast(D)));
++    try o.go(f, .{ rows, 1, 1 }, 640, 0, null, &a);
++}
++
++/// Fused post-loop mHC fold + GLP v3 direction.(L-1) projection + COLL=2 collapse + final RMSNorm (0076).
++pub fn glpFinal(o: Ops, x_in: u64, xs: usize, x_out: u64, g: u64, gr: usize, world: usize, post: u64, comb: u64, pre: u64, nw: u64, nwbf16: bool, out: u64, dir: u64, alpha: f32, capture_row0: u64, eps: f32, rows: usize, D: usize) !void {
++    const f = o.f.glp_final orelse return error.NoGlpKernel;
++    if (rows == 0) return;
++    if (world == 0 or (D % 128) != 0 or D > 5120) return error.Shape;
++    var a: cuda.Args = .{};
++    a.add(x_in);
++    a.add(@as(i64, @intCast(xs)));
++    a.add(x_out);
++    a.add(g);
++    a.add(@as(i64, @intCast(gr)));
++    a.add(@as(c_int, @intCast(world)));
++    a.add(post);
++    a.add(comb);
++    a.add(pre);
++    a.add(nw);
++    a.add(@as(c_int, @intFromBool(nwbf16)));
++    a.add(out);
++    a.add(dir);
++    a.add(alpha);
++    a.add(capture_row0);
++    a.add(eps);
++    a.add(@as(c_int, @intCast(rows)));
++    a.add(@as(c_int, @intCast(D)));
++    try o.go(f, .{ rows, 1, 1 }, 640, 0, null, &a);
++}
++
+ /// Out-of-place bit-exact row compaction [S, W] -> [S, J] after final DSpark attention (0052b).
+ pub fn dsCompactFinal(o: Ops, src_part: u64, dst_part: u64, src_x: u64, dst_x: u64, src_pre: u64, dst_pre: u64, src_post: u64, dst_post: u64, src_comb: u64, dst_comb: u64, S: usize, W: usize, J: usize, D: usize) !void {
+     const f = o.f.ds_compact_final orelse return error.NoCompactFinal;
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index f2550177..6e97690d 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -71,6 +71,9 @@ pub const Functions = struct {
+     image_keep: ?cuda.Function = null,
+     image_split: ?cuda.Function = null,
+     image_merge: ?cuda.Function = null,
++    glp_post_fold: ?cuda.Function = null,
++    glp_attn: ?cuda.Function = null,
++    glp_final: ?cuda.Function = null,
+     ds_compact_final: ?cuda.Function = null,
+     ds_cands_merge: ?cuda.Function = null,
+     ds_cands_merge_markov: ?cuda.Function = null,
+@@ -172,6 +175,9 @@ pub const Functions = struct {
+         f.image_keep = m_glue.function("dsv41_image_keep") catch null;
+         f.image_split = m_glue.function("dsv41_image_split") catch null;
+         f.image_merge = m_glue.function("dsv41_image_merge") catch null;
++        f.glp_post_fold = m_glue.function("dsv41_glp_post_fold") catch null;
++        f.glp_attn = m_glue.function("dsv41_glp_attn") catch null;
++        f.glp_final = m_glue.function("dsv41_glp_final") catch null;
+         f.ds_compact_final = m_glue.function("dsv41_ds_compact_final") catch null;
+         f.ds_cands_merge = m_glue.function("dsv41_ds_cands_merge") catch null;
+         f.ds_cands_merge_markov = m_glue.function("dsv41_ds_cands_merge_markov") catch null;
+@@ -709,6 +715,9 @@ pub const Ops = struct {
+     pub const imageKeep = glue_ops.imageKeep;
+     pub const imageSplit = glue_ops.imageSplit;
+     pub const imageMerge = glue_ops.imageMerge;
++    pub const glpPostFold = glue_ops.glpPostFold;
++    pub const glpAttn = glue_ops.glpAttn;
++    pub const glpFinal = glue_ops.glpFinal;
+     pub const dsStage = glue_ops.dsStage;
+     pub const dsAcceptRows = glue_ops.dsAcceptRows;
+     pub const dsStageRows = glue_ops.dsStageRows;
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index a4cd67e0..cd7aec44 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -29,6 +29,7 @@ const x3ldEpi = pk.x3ldEpi;
+ /// The knobs onto a forward before its buffer plan, on every rank; R1 is read where the forward is made (`r1`).
+ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     try @import("layer_hash_forward.zig").attach(f, io, env("TF_DSV41_LAYER_HASH"), rank);
++    try @import("glp.zig").attach(f, io, env("TF_DSV41_GLP"), env("TF_DSV41_GLP_ALPHA"), env("TF_DSV41_GLP_CAPTURE_DIR"), rank);
+     f.opts.kv_norm_store = try kvNormStore(&env);
+     f.opts.router_group_rot = try routerGroupRot(&env);
+     f.opts.x3ld_epi = try x3ldEpi(&env);
+diff --git a/zig/src/families/deepseek_v41/state_test.zig b/zig/src/families/deepseek_v41/state_test.zig
+index 825f18d9..72aa3034 100644
+--- a/zig/src/families/deepseek_v41/state_test.zig
++++ b/zig/src/families/deepseek_v41/state_test.zig
+@@ -57,3 +57,7 @@ test {
+ test {
+     _ = @import("session_budget.zig");
+ }
++
++test {
++    _ = @import("glp.zig");
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index a0c5a2eb..8742d110 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -81,6 +81,9 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_ENGRAM_REAP_BATCH", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_SPLIT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_SPLIT_WEIGHTS", .scope = .dsv41, .kind = .path, .forms = "comma-separated positive integer rank weights whose normalized sum is <= 8 (e.g. 1,3)" },
++    .{ .name = "TF_DSV41_GLP", .scope = .dsv41, .kind = .path, .forms = "a path without control characters to a GLP spec_version 3 GGUF sidecar" },
++    .{ .name = "TF_DSV41_GLP_ALPHA", .scope = .dsv41, .kind = .signed_real, .forms = "a finite float overriding the GLP sidecar's glp.alpha_default" },
++    .{ .name = "TF_DSV41_GLP_CAPTURE_DIR", .scope = .dsv41, .kind = .path, .forms = "an opt-in directory path on rank 0 for post-fold GLP activation capture" },
+     .{ .name = "TF_DSV41_NEEDS_POOL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_SPLIT_DEDUP", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_SPLIT_EARLY", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+-- 
+2.50.1 (Apple Git-155)
+

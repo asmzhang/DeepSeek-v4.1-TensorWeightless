@@ -1,0 +1,11 @@
+--- a/scripts/config.sh
++++ b/scripts/config.sh
+@@ -388,6 +388,8 @@
+   [[ -z "$L2PF_ENGRAM_LATE" ]] || _out+=("TF_DSV41_L2PF_ENGRAM_LATE=$L2PF_ENGRAM_LATE")
+   [[ -z "$ENGRAM_WKV_SHARD" ]] || _out+=("TF_DSV41_ENGRAM_WKV_SHARD=$ENGRAM_WKV_SHARD")
+   [[ -z "${PF_TBO:-}" ]] || _out+=("TF_DSV41_PF_TBO=$PF_TBO")
++  # IP-567: extra engine variables for a diagnostic window (space-separated NAME=VALUE), empty in production
++  if [[ -n "${EXTRA_ENGINE_ENV:-}" ]]; then local _x; for _x in $EXTRA_ENGINE_ENV; do _out+=("$_x"); done; fi
+   [[ -z "$ATTN_SPLIT_P2" ]] || _out+=("TF_DSV41_ATTN_SPLIT_P2=$ATTN_SPLIT_P2")
+   [[ -z "$DENSE_GB10" ]] || _out+=("TF_DSV41_DENSE_GB10=$DENSE_GB10")
+   [[ -z "${DENSE_GB10_MTP:-}" ]] || _out+=("TF_DSV41_DENSE_GB10_MTP=$DENSE_GB10_MTP")

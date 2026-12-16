@@ -1,0 +1,19 @@
+--- a/start.sh
++++ b/start.sh
+@@ -72,6 +72,7 @@
+ [[ "$DRAFTS" != 0 ]] || SERVE+=(--no-drafts)
+ [[ -z "$REASONING_EFFORT" ]] || SERVE+=(--reasoning-effort "$REASONING_EFFORT")
+ [[ "$API_KEY" != 1 ]] || SERVE+=(--api-key-file "$API_KEY_IN_CONTAINER")
++[[ "${CLAMP_MAX_TOKENS:-0}" == 0 ]] || SERVE+=(--clamp-max-tokens)  # IP-567: explicit max_tokens cut to the context room left
+ SERVE+=("$@")
+ 
+ B=$'\033[1m'; M=$'\033[1;35m'; G=$'\033[1;32m'; D=$'\033[2m'; R=$'\033[0m'
+@@ -350,7 +351,7 @@
+ start=$SECONDS
+ until curl -sf --max-time 5 "${AUTH[@]}" "$URL/v1/models" >/dev/null 2>&1; do
+   running_here || fail "rank 0 exited (code $(docker inspect -f '{{.State.ExitCode}}' "$CONTAINER_NAME")) before it was ready"
+-  running_worker 1 || fail "rank 1 on $(worker_host 1) exited before the server was ready"
++  running_worker 1 || { sleep 5; running_worker 1; } || fail "rank 1 on $(worker_host 1) exited before the server was ready"  # IP-567: one failed ssh (a DNS blip) is not a dead rank
+   (( SECONDS - start < WAIT_TIMEOUT )) || fail "not ready after ${WAIT_TIMEOUT}s (WAIT_TIMEOUT)"
+   sleep 5
+ done
