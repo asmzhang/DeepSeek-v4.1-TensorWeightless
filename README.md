@@ -1,8 +1,81 @@
-# DeepSeek-V4.1-Flash-1214 on 2x DGX Spark: weightless refusal steering, chosen per request
+# DeepSeek-V4.1-Flash-1214 on 2x DGX Spark: stock and abliterated from one engine, chosen per request
 
-One TP=2 engine on two NVIDIA DGX Sparks serves both the stock model and an abliterated one. Each request chooses its
-refusal-steering strength (`glp_alpha`). The weights are not changed: a 555 KB steering file removes refusals at serve
-time, and `glp_alpha: 0` gives the stock model.
+**One copy of the weights serves both the stock model and an abliterated one. Each request chooses how strongly
+refusals are removed, with no cost in speed. It runs on two DGX Sparks with twice the KV pool and three times the
+streams of the base kit. Two upstream faults that corrupted or failed replies are fixed at the root.**
+
+## What this work achieves
+
+- **Abliteration without new weights.** A 555 KB steering file removes refusals at serve time. Thinking off:
+  - at strength 1.0, the model answers 32/32 held-out refusal prompts and all 32 benign prompts;
+  - at strength 0 (stock), it refuses all 32.
+- **The strength is chosen per request.** `glp_alpha` (0 to 4) goes in the request body or the `X-GLP-Alpha` header.
+  - Requests at different strengths share one batch on one engine.
+  - One gateway can offer stock and three abliteration levels (0.5 / 1.0 / 1.5) at every thinking level: 16 routes,
+    one model.
+- **No speed cost.** Decode is 83.6 tok/s for one stream and 139.9 tok/s for 8 streams. Stock without steering
+  measured 83.8 tok/s for one stream. DSpark speculative decoding stays on.
+- **More capacity.**
+  - KV pool of **4,194,304 tokens** split over the two Sparks; the kit default is 2,097,152, replicated.
+  - **12 concurrent streams** of 1M context each; the kit default is 4.
+  - Conversations park to NVMe on stop and resume at start: 38K tokens in 0.5 s, against 13.9 s cold.
+- **Two upstream faults fixed at the root:**
+  - Split KV sometimes turned replies into runs of `<｜begin▁of▁sentence｜>`
+    ([MiaAI #173](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/173)). Before the fix:
+    3/45 junk replies; after: 0/90.
+  - Beside a long-context stream, DSpark failed every stream in the round with `SharedFeedbackLost`.
+
+## How it works
+
+1. **The steering direction.**
+   - We ran 64 refusal and 64 benign prompts through the engine, with thinking off and on.
+   - A capture mode (patch 0076, `GLP_CAPTURE_DIR`) recorded the last-token hidden state at every layer.
+   - For each of layers 11-37, the difference of the two means is the refusal direction. Every kept layer separates
+     the sets at p <= 0.005 against 200 label shuffles.
+   - The 27 directions are stored as a GLP v3 file (the [weightless](https://github.com/msuiche/weightless) format).
+2. **Removing it at serve time.**
+   - At each steered layer, the engine projects the hidden state off that layer's direction, scaled by alpha.
+   - The projection is fused into the existing hidden-state fold kernels (patch 0076), so there is no separate
+     kernel.
+   - The quantized weights are not touched, so alpha 0 gives the stock model.
+3. **Per request** (patch 0080).
+   - Each slot carries its own alpha. Batched launches read it per row from the row table; one-slot CUDA graphs read
+     it from their static inputs.
+   - Alpha 0 skips the steering kernels.
+   - The alpha is part of the prompt-cache key, so a cached prefix is never reused at another strength.
+   - Speculative drafts are verified by the steered model, so no unsteered token reaches the output.
+4. **Capacity.**
+   - Each Spark owns part of the KV pool: 3:2, because the worker also runs the vision sidecar (patches 0075, 0079).
+   - The ranks exchange only the rows that attention selects.
+   - Patch 0084 makes both ranks agree on that selection. Before it, near-tie differences between the two ranks'
+     top-k made one rank read rows the other had never written. This was the junk-reply fault.
+5. **Stability.**
+   - Patch 0083 stops the DSpark shared re-probe from asking for feedback that the row policy never gives (the cause
+     of `SharedFeedbackLost`).
+   - Patch 0077 lets boot agreements wait for the slower rank.
+   - Patch 0078 makes capture record the last prompt row of every prefill.
+
+[FINDINGS.md](FINDINGS.md) has the root-cause analysis. [RESULTS.md](RESULTS.md) has every measurement.
+
+## Why this is useful
+
+- **One model, two behaviours.**
+  - Weight-edited abliteration changes and re-quantizes the weights, so stock and abliterated use need two copies of a large
+    model.
+  - Here they are one engine: the client chooses per session, and nothing is reloaded.
+- **Tunable and reversible.**
+  - The strength is a number, not a separate build. You can test 0.5 against 1.5 on the same boot, and set alpha 0
+    to go back to stock.
+  - The file is small and checkable. `glpcheck.py` validates it, and its fingerprint is part of the boot agreement
+    between the ranks.
+- **Reusable method.** The capture and build scripts make a new direction for another checkpoint of this model
+  family, from prompts you choose.
+- **Fixes for everyone on the kit.**
+  - Anyone who runs the MiaAI kit with `KV_SPLIT=1` can get the junk replies of #173. Patch 0084 removes them.
+  - Patch 0083 removes a round-wide HTTP 500 under mixed long and short load.
+  - Both ship in the same patch series as the steering. 0084 also updates tests that 0080 changed.
+
+## Compared with the base kit
 
 This repo is a recipe on top of [MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)
 at `f740dc9`. It holds patches, a config, the steering file and the evaluation tools. It holds no model weights.
