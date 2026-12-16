@@ -82,6 +82,53 @@ Thinking off, drafts on, `eval/bench_ip563.py decode`. The figures are tok/s: pe
 The engine before 0080 and 0084, on the same pool, measured 84.0 / 140.3, so steering and the fixes cost nothing
 measurable. Stock with drafts on, before steering, measured 83.8 tok/s for 1 stream.
 
+## Tuning sweep (2026-12-16)
+
+We tried 9 settings on the final engine and pool, one boot each, with `eval/panel.py`. The panel uses a different prompt
+set from the decode table above, so compare its rows with each other only.
+
+The panel:
+- **1-stream decode:** 384 tokens, the median of 3 runs. Its three cells are T=0 code (thinking off), T=1 code (thinking
+  off) and T=1 prose (thinking on).
+- **8-stream aggregate:** 8 different prompts at T=1, thinking off, 384 tokens each, one run.
+- **Cold prefill:** prompts of 10.3K, 41.4K and 165.1K to 165.6K tokens (the panel's 8K, 32K and 128K targets), each with a
+  fresh nonce so that no prefix cache hits.
+
+Every request used `glp_alpha` 1.0. Figures are tok/s; the 1-stream cells show min / median / max.
+
+| setting | T=0 code | T=1 code | T=1 prose, thinking | 8 streams | prefill 10K / 41K / 165K |
+|---|---|---|---|---|---|
+| previous config (`ADAPT_BYPASS=0`) | 68.2 / 69.9 / 71.3 | 62.4 / 70.9 / 73.7 | 53.0 / 57.8 / 62.9 | 125.4 | 2,525 / 2,668 / 2,369 |
+| **`ADAPT_BYPASS=4` (now served)** | 69.0 / 72.4 / 75.3 | 68.6 / 72.1 / 74.0 | 57.5 / 61.4 / 61.5 | 127.0 | 2,505 / 2,659 / 2,365 |
+| `EXPERT_TOPP=0.90` (lossy) | 69.5 / 70.9 / 75.3 | 66.4 / 74.4 / 75.5 | 56.1 / 59.5 / 60.0 | 131.1 | 2,509 / 2,666 / 2,366 |
+| `EXPERT_TOPP=0.85` (lossy, the kit's default) | 74.7 / 75.0 / 85.8 | 67.9 / 69.9 / 70.7 | 58.0 / 62.0 / 66.5 | 138.3 | 2,512 / 2,666 / 2,368 |
+| `PF_OVERLAP=4`, `SITE=1`, `ROCE_CHUNKED_KB=128` | 68.5 / 70.8 / 72.7 | 60.2 / 65.5 / 68.4 | 55.4 / 55.9 / 61.2 | 127.4 | 2,415 / 2,560 / 2,278 |
+| `DENSE_PDL`, `LIN2_CLUSTER`, `DRAFT_TEMP_ADAPT`, `DSPARK_WIDTH=7`, `EMC` | 67.3 / 67.7 / 69.4 | 54.3 / 57.6 / 63.4 | 48.6 / 50.5 / 52.0 | 118.7 | 2,518 / 2,668 / 2,371 |
+| draft tree, `TF_DSV41_TREE=2` | 67.3 / 68.0 / 69.4 | 66.5 / 68.0 / 68.3 | 54.9 / 55.0 / 56.6 | 123.2 | 2,314 / 2,660 / 2,364 |
+| draft tree, `TF_DSV41_TREE=3` | 63.9 / 67.0 / 72.0 | 56.5 / 57.7 / 63.4 | 52.2 / 54.2 / 57.6 | 124.9 | 2,468 / 2,637 / 2,366 |
+| `PF_TBO=1` (with or without `PF_4K=1`) | did not start: prefill TBO is unsupported on TP=2 split KV | | | | |
+
+What we took from it:
+- **`ADAPT_BYPASS=4` is served.** In rounds of 4 or more streams it stops drafting while drafts cost more than they
+  return, and it probes again every 24 rounds. Drafts are verified, so the output does not change. It is the kit's own
+  default when `EXPERT_TOPP` is empty; our earlier config had turned it off. Every decode cell moved up, but all moves
+  are inside the run-to-run spread, so we claim no speed gain for it.
+- **`EXPERT_TOPP` is faster and lossy.** It prunes routed experts by routing weight (top-p). At 0.85 (the kit's default), T=0 code went
+  from 68.2-71.3 to 74.7-85.8 and 8 streams from 125.4 to 138.3. We leave it empty to keep full expert routing. Set
+  `EXPERT_TOPP=0.85` in `config/local.sh` if you want the speed and accept the change in output.
+- **Slower, not served:**
+  - The prefill overlap settings cost about 4 % at every prompt length.
+  - The decode bundle in row 6 cost 13 % on thinking prose and 19 % on T=1 code.
+- **The upstream draft tree did not help here.** We tried TensorFold's parallel draft-tree verification (commit
+  `37ae75b`), ported onto this engine with the steering patches, both times with `ADAPT_BYPASS=4`. It scored the same
+  on the quality gate and passed a 47K-token long-context round, but every decode cell was slower than both rows above and no prefill cell was faster: T=1 code fell 19 % at tree 3, and 10K prefill fell 8 % at tree 2.
+  Our reading is that each extra tree row reads more routed experts from memory (about 273 GB/s a rank on GB10), and
+  the extra accepted tokens do not pay for those reads. The port is not in this repo.
+- **Quality:** `eval/qual_gate.py` ran six checks: strict JSON, a Python function, a tool call, a 32K needle in a
+  haystack, one thinking question, and one arithmetic question without thinking. We ran it on `ADAPT_BYPASS=4`, both
+  `EXPERT_TOPP` values and tree 2. Each scored 5 of 6 with the same results: every run gave 37 to the arithmetic
+  question, where the answer is 88. The gate is coarse: it found no difference even for the lossy `EXPERT_TOPP`.
+
 ## Capacity and memory (earlier engines with 0075-0078 or 0075-0079)
 
 | check | result |

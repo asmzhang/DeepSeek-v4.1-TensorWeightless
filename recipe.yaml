@@ -108,7 +108,7 @@ launch:
     COPY_DRAFTER: '1'
     PF_DENSE_FP8: '1'
     EXPERT_TOPP: ''
-    ADAPT_BYPASS: '0'
+    ADAPT_BYPASS: '4'
     SESSIONS: '1'
     SESSION_SLOTS: '1'
     SESSION_RAM_MIB: '256'
@@ -191,6 +191,12 @@ results:
   ip567_long_context: '47,392-token prompt beside short thinking streams: 0080+0083 all 200 in 3 rounds (a 47,392-token prompt beside 3, 6 and 15 short thinking streams), 0 failed rounds, 0 SharedFeedbackLost lines (window 5); pre-0080 image 2 failed rounds (HTTP 500), so the
     fault is upstream'
   ip567_mixed_alphas_0083: '34/34 requests at alpha 0 and the boot alpha (solo, mixed 6+6, uniform 8, two boot groups of 4): 0 failed rounds; draft acceptance 0.62-0.77 (window 5)'
+  tuning_sweep_20261216: 'panel of RESULTS.md "Tuning sweep", tok/s median of 3 (1-stream) or 1 run (8-stream). ADAPT_BYPASS
+    0 -> 4: 69.9 -> 72.4 T=0 code, 70.9 -> 72.1 T=1 code, 57.8 -> 61.4 T=1 thinking prose, 125.4 -> 127.0 8 streams; inside
+    the run-to-run spread, output unchanged, kept as the kit default. EXPERT_TOPP 0.85 (lossy): 75.0 T=0 code, 138.3 8
+    streams; not enabled. Slower: PF_OVERLAP=4 + ROCE_CHUNKED_KB=128 (prefill -4 %), DENSE_PDL + LIN2_CLUSTER +
+    DRAFT_TEMP_ADAPT + DSPARK_WIDTH=7 + EMC (thinking prose -13 %), upstream draft tree 37ae75b at TREE=2 and 3.
+    PF_TBO=1 refuses to start on TP=2 split KV'
   decode_1_stream_tok_s: 84.02
   decode_8_streams_agg_tok_s: 140.25
   tools: 6/6

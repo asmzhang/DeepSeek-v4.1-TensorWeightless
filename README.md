@@ -14,7 +14,7 @@ Built on [MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks](https://github.com/M
 | refusal prompts answered (32 held out, thinking off) | 0/32 | 32/32 at alpha 1.0, benign 32/32 |
 | KV pool | 2,097,152 tokens, replicated | 4,194,304 tokens, split 3:2 over the Sparks |
 | streams | 4 | 12, 1M context each |
-| decode, 1 / 8 streams | 83.8 tok/s stock | 83.6 / 139.9 tok/s steered |
+| decode, 1 / 8 streams | 83.8 tok/s stock | 83.6 / 139.9 tok/s steered (`ADAPT_BYPASS=0`, see below) |
 | split-KV junk replies ([MiaAI #173](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/173)) | 3/45 replies | 0/90 (patch 0084) |
 | `SharedFeedbackLost` beside a long prompt | HTTP 500 for the whole round | fixed (patch 0083) |
 | sessions on stop | lost | parked to NVMe; a 38K conversation resumes in 0.5 s |
@@ -35,6 +35,15 @@ Built on [MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks](https://github.com/M
    stands down while the row policy owns the rows.
 
 Details: [FINDINGS.md](FINDINGS.md). Every measurement: [RESULTS.md](RESULTS.md).
+
+**Tuning (2026-12-16).** We tried 9 settings on the final engine with a fixed panel (`eval/panel.py`); the full table is
+in [RESULTS.md](RESULTS.md#tuning-sweep-2026-12-16).
+- **Now served:** `ADAPT_BYPASS=4`, the kit's own default with full expert routing. It skips drafts in rounds of 4 or
+  more streams while they do not pay. It does not change the output, and its speed change is inside the run-to-run
+  spread.
+- **Optional, lossy:** `EXPERT_TOPP=0.85` gave +10 % at 8 streams. We leave it off.
+- **Slower here:** the prefill overlap settings, a lossless decode bundle, and TensorFold's parallel draft tree.
+- **Did not start:** `PF_TBO=1`, which is unsupported on TP=2 split KV.
 
 ## Why it is useful
 
@@ -128,7 +137,7 @@ budget (the routes allow 16K to 131K); "budget out" means no answer within that 
 | `config/local.sh` | the kit config we serve with |
 | `steering/` | the steering file, its sha256, `glpcheck.py` (validator), `capture_glp.py` and `build_glp_vector.py` (how we made it) |
 | `prompts/` | calibration sets (64 refusal + 64 benign) and held-out eval sets (32 + 32); prompts only |
-| `eval/` | `eval_stage_b.py` (refusal / benign / parity eval), `rescore.py` (opening-based re-judge), `bench_ip563.py` (decode, tools, vision, memory stress) |
+| `eval/` | `eval_stage_b.py` (refusal / benign / parity eval), `rescore.py` (opening-based re-judge), `bench_ip563.py` (decode, tools, vision, memory stress), `panel.py` (the tuning panel: decode and cold prefill), `qual_gate.py` (six quick output checks) |
 | `gateway/` | LiteLLM routes example |
 | `recipe.yaml` | the full recipe record: settings, memory, known issues, results |
 
@@ -141,7 +150,7 @@ budget (the routes allow 16K to 131K); "budget out" means no answer within that 
 | 0079 | split-exchange host checks accept the packed owner schedule, so uneven owners run |
 | 0080 | per-request `glp_alpha` / `X-GLP-Alpha` |
 | 0083 | `SharedFeedbackLost` root fix (shared re-probe stands down under a family row policy) |
-| 0084 | split-KV junk root fix (`TF_DSV41_KV_SPLIT_AGREE`: `1` default, `0` old behaviour, `gather` control) |
+| 0084 | split-KV junk root fix (`TF_DSV41_KV_SPLIT_AGREE`: `1` default, `0` old behaviour, `gather` control); sent upstream without the switch as [ashhart/TensorFold#9434](https://github.com/ashhart/TensorFold/pull/9434) |
 
 The tags `IP-563` and `IP-567` in file names and comments are our internal change numbers.
 
